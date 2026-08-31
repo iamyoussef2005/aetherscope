@@ -1,0 +1,15 @@
+# Core Network Analysis & Sniffing
+scapy>=2.5.0
+
+# User Interface & Visualizations
+streamlit>=1.35.0
+plotly>=5.22.0
+pandas>=2.2.0
+streamlit-autorefresh>=1.0.1
+
+# System & Performance Utilities
+psutil>=5.9.8
+
+# Testing & Quality Assurance
+pytest>=8.2.0
+pytest-asyncio>=0.23.7

@@ -1,0 +1,33 @@
+version: '3.8'
+
+services:
+  aetherscope:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aetherscope-analyzer
+    # Use host network mode to allow Scapy to inspect host interfaces directly
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      - AETHERSCOPE_AUTH_ENABLED=true
+      - AETHERSCOPE_ADMIN_USER=admin
+      - AETHERSCOPE_ADMIN_PASSWORD=
+      - AETHERSCOPE_ANALYST_USER=analyst
+      - AETHERSCOPE_ANALYST_PASSWORD=
+      - AETHERSCOPE_INTERFACE=
+      - AETHERSCOPE_DYNAMIC_MODE=true
+      - AETHERSCOPE_DPI_ENABLED=true
+      - AETHERSCOPE_WINDOW_SECONDS=10.0
+      - AETHERSCOPE_SYN_FLOOD_MIN_COUNT=25
+      - AETHERSCOPE_SYN_ACK_RATIO=3.0
+      - AETHERSCOPE_PORT_SCAN_THRESHOLD=10
+      - AETHERSCOPE_VOLUME_SPIKE_MULTIPLIER=3.0
+      - AETHERSCOPE_REFRESH_INTERVAL=2
+      - AETHERSCOPE_LOG_LEVEL=INFO
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    restart: unless-stopped
