@@ -24,8 +24,14 @@ aetherscope/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml            # GitHub Actions CI/CD (ruff, mypy, pytest, benchmark, Docker)
+├── docs/
+│   └── images/               # SOC dashboard screenshots embedded in README
+├── samples/
+│   ├── aetherscope_demo.pcap # Ready-to-upload multi-layer attack PCAP sample
+│   └── generate_sample_pcap.py # Reproducible generator for the demo PCAP
 └── tests/
+    ├── test_app_ui.py        # Streamlit AppTest UI & RBAC integration tests
     ├── test_auth.py          # Auth, PBKDF2, secret persistence & brute-force lockout tests
-    ├── test_detector.py      # Anomaly detection, baseline poisoning, DPI & DB tests
-    ├── test_notifier.py      # CEF, RFC-5424, Webhook payloads, severity & URL safety tests
+    ├── test_detector.py      # Anomaly detection, anti-evasion DPI, ARP/ICMP & allowlist tests
+    ├── test_notifier.py      # CEF, RFC-5424, Webhook payloads, severity & SSRF protection tests
     └── test_sniffer.py       # Synthetic Scapy parsing, PCAP replay, demo replay & pruning tests

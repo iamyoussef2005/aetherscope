@@ -136,10 +136,11 @@ class TestAlertDispatcher(unittest.TestCase):
         finally:
             dispatcher.shutdown()
 
-    def test_invalid_webhook_url_rejection(self) -> None:
-        """Verifies only http/https URLs with valid hostnames are accepted."""
+    def test_invalid_webhook_url_rejection_and_ssrf_protection(self) -> None:
+        """Verifies scheme validation and SSRF protection against localhost/private/metadata IPs."""
         self.assertTrue(is_valid_webhook_url("https://hooks.slack.com/services/T00/B00/XXX"))
-        self.assertTrue(is_valid_webhook_url("http://localhost:9000/webhook"))
+        self.assertFalse(is_valid_webhook_url("http://localhost:9000/webhook"))
+        self.assertTrue(is_valid_webhook_url("http://localhost:9000/webhook", allow_private=True))
 
         invalid_urls = [
             None,
@@ -151,14 +152,26 @@ class TestAlertDispatcher(unittest.TestCase):
             "https://",
             "not-a-url",
             "https://example.com/has space",
+            "http://127.0.0.1:8080/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/internal",
+            "http://192.168.1.50/hook",
         ]
         for bad_url in invalid_urls:
             self.assertFalse(is_valid_webhook_url(bad_url), f"Expected rejection for {bad_url!r}")
 
-        # Ensure _send_webhook refuses to open invalid URLs
+        # Ensure _send_webhook refuses to open invalid or SSRF-resolving URLs
         self.cfg.webhook_enabled = True
         self.cfg.webhook_url = "file:///etc/passwd"
         with patch("aetherscope.notifier.urllib.request.urlopen") as mock_urlopen:
+            self.dispatcher._send_webhook({"alert_type": "TEST", "severity": "CRITICAL"})
+            mock_urlopen.assert_not_called()
+
+        self.cfg.webhook_url = "https://internal-alias.example.com/hook"
+        with patch(
+            "aetherscope.notifier.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("169.254.169.254", 0))],
+        ), patch("aetherscope.notifier.urllib.request.urlopen") as mock_urlopen:
             self.dispatcher._send_webhook({"alert_type": "TEST", "severity": "CRITICAL"})
             mock_urlopen.assert_not_called()
 

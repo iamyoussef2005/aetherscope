@@ -9,7 +9,13 @@ baselining, Layer 7 Deep Packet Inspection (DPI), outbound alert dispatchers
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
+
+
+def _parse_csv_env(var_name: str) -> List[str]:
+    """Parses a comma-separated environment variable into stripped non-empty strings."""
+    raw = os.getenv(var_name, "")
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 # Repository root directory (parent of the `aetherscope` package)
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
@@ -92,6 +98,9 @@ class NotifierConfig:
     syslog_protocol: str = os.getenv("AETHERSCOPE_SYSLOG_PROTO", "UDP").upper()
     syslog_format: str = os.getenv("AETHERSCOPE_SYSLOG_FORMAT", "CEF")  # CEF or RFC5424
     min_alert_severity: str = os.getenv("AETHERSCOPE_NOTIFY_MIN_SEV", "WARNING")  # INFO, WARNING, CRITICAL
+    allow_private_webhooks: bool = os.getenv(
+        "AETHERSCOPE_ALLOW_PRIVATE_WEBHOOKS", "false"
+    ).lower() in ("1", "true", "yes")
 
 
 @dataclass
@@ -152,6 +161,14 @@ class DPIConfig:
     enable_credential_leak_detection: bool = os.getenv(
         "AETHERSCOPE_CRED_LEAKS", "true"
     ).lower() in ("1", "true", "yes")
+    tcp_stream_reassembly_enabled: bool = os.getenv(
+        "AETHERSCOPE_STREAM_REASSEMBLY", "true"
+    ).lower() in ("1", "true", "yes")
+    tcp_stream_max_flows: int = int(os.getenv("AETHERSCOPE_STREAM_MAX_FLOWS", "1024"))
+    tcp_stream_max_bytes: int = int(os.getenv("AETHERSCOPE_STREAM_MAX_BYTES", "4096"))
+    allowlist_domains: List[str] = field(
+        default_factory=lambda: _parse_csv_env("AETHERSCOPE_ALLOWLIST_DOMAINS")
+    )
 
 
 @dataclass
@@ -200,6 +217,22 @@ class AnomalyThresholds:
         os.getenv("AETHERSCOPE_VOLUME_MIN_PACKETS", "30")
     )
     ewma_alpha: float = float(os.getenv("AETHERSCOPE_EWMA_ALPHA", "0.20"))
+
+    # 4. ICMP Flood & ARP Spoofing Safety Thresholds
+    icmp_flood_min_count: int = int(
+        os.getenv("AETHERSCOPE_ICMP_FLOOD_MIN_COUNT", "25")
+    )
+    icmp_rate_per_sec_threshold: float = float(
+        os.getenv("AETHERSCOPE_ICMP_RATE_THRESHOLD", "3.0")
+    )
+    arp_spoof_window_seconds: float = float(
+        os.getenv("AETHERSCOPE_ARP_SPOOF_WINDOW", "300.0")
+    )
+
+    # 5. Trusted Source IP Allowlist
+    allowlist_ips: List[str] = field(
+        default_factory=lambda: _parse_csv_env("AETHERSCOPE_ALLOWLIST_IPS")
+    )
 
 
 @dataclass

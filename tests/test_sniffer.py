@@ -95,12 +95,15 @@ class TestSnifferAndIngestion(unittest.TestCase):
         assert parsed_icmp is not None
         self.assertEqual(parsed_icmp["protocol"], "ICMP")
 
-        arp_pkt = Ether() / ARP(psrc="10.0.0.9", pdst="10.0.0.1")
+        arp_pkt = Ether(src="00:11:22:33:44:55") / ARP(
+            psrc="10.0.0.9", pdst="10.0.0.1", hwsrc="00:11:22:33:44:55"
+        )
         parsed_arp = self.pipeline._parse_packet(arp_pkt)
         self.assertIsNotNone(parsed_arp)
         assert parsed_arp is not None
         self.assertEqual(parsed_arp["protocol"], "ARP")
         self.assertEqual(parsed_arp["src_ip"], "10.0.0.9")
+        self.assertEqual(parsed_arp["src_mac"], "00:11:22:33:44:55")
 
         # 4. Non-IP/non-ARP link frame is ignored
         non_ip = Ether(type=0x88CC) / Raw(load=b"lldp")
@@ -234,6 +237,58 @@ class TestSnifferAndIngestion(unittest.TestCase):
         self.assertEqual(remaining_alerts[0]["alert_type"], "TCP_SYN_FLOOD")
         self.assertEqual(len(remaining_metrics), 1)
         self.assertEqual(remaining_metrics[0]["packet_count"], 10)
+
+    def test_all_time_queries_and_alert_filtering(self) -> None:
+        """Verifies seconds=None returns historical PCAP data and alert filters work."""
+        historical_ts = 1_650_000_000.0
+        self.db.bulk_insert_packets([
+            {
+                "timestamp": historical_ts,
+                "src_ip": "10.10.1.5",
+                "dst_ip": "10.10.1.1",
+                "protocol": "TCP",
+                "src_port": 41111,
+                "dst_port": 80,
+                "length": 150,
+            }
+        ])
+        self.db.insert_anomaly({
+            "timestamp": historical_ts,
+            "alert_type": "ARP_SPOOFING",
+            "severity": "CRITICAL",
+            "source_ip": "10.10.1.5",
+            "target_ip": "10.10.1.1",
+            "description": "Historical ARP conflict",
+        })
+        self.db.insert_metric({
+            "timestamp": historical_ts,
+            "packet_count": 1,
+            "byte_count": 150,
+            "bandwidth_kbps": 1.2,
+        })
+
+        # Windowed 300s query excludes historical records; seconds=None includes them
+        self.assertEqual(self.db.get_summary_stats(seconds=300)["total_packets"], 0)
+        all_summary = self.db.get_summary_stats(seconds=None)
+        self.assertEqual(all_summary["total_packets"], 1)
+        self.assertEqual(all_summary["total_alerts"], 1)
+        self.assertEqual(len(self.db.get_traffic_history(seconds=None)), 1)
+        self.assertEqual(len(self.db.get_protocol_distribution(seconds=None)), 1)
+        self.assertEqual(len(self.db.get_top_talkers(seconds=None)["top_sources"]), 1)
+
+        # Distinct alert types + IP/type filtering
+        self.assertEqual(self.db.get_distinct_alert_types(), ["ARP_SPOOFING"])
+        filtered = self.db.get_recent_alerts(
+            limit=10,
+            severity="CRITICAL",
+            alert_type="ARP_SPOOFING",
+            source_ip_query="10.10.1.",
+        )
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(
+            self.db.get_recent_alerts(limit=10, source_ip_query="99.99.99."),
+            [],
+        )
 
 
 if __name__ == "__main__":

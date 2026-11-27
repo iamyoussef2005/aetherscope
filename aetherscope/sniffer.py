@@ -53,6 +53,8 @@ VALID_DEMO_SCENARIOS = (
     "warmup",
     "port_scan",
     "syn_flood",
+    "arp_spoofing",
+    "icmp_flood",
     "dns_tunneling",
     "web_exploits",
     "cred_leak",
@@ -107,6 +109,9 @@ def parse_scapy_packet(
         elif pkt.haslayer(ARP):
             src_ip = str(pkt[ARP].psrc)
             dst_ip = str(pkt[ARP].pdst)
+            src_mac = (
+                str(pkt[ARP].hwsrc).lower() if hasattr(pkt[ARP], "hwsrc") else None
+            )
             return {
                 "timestamp": timestamp,
                 "src_ip": src_ip,
@@ -114,6 +119,7 @@ def parse_scapy_packet(
                 "protocol": "ARP",
                 "src_port": None,
                 "dst_port": None,
+                "src_mac": src_mac,
                 "length": pkt_len,
                 "tcp_flags": "",
                 "dns_query": None,
@@ -492,6 +498,57 @@ def _build_demo_scenario_packets(scenario: str, base_ts: float) -> List[Dict[str
             )
         ts += 80 * 0.02 + 2.0
 
+    if scenario in ("all", "arp_spoofing"):
+        packets.append(
+            {
+                "timestamp": ts,
+                "src_ip": "192.168.1.1",
+                "dst_ip": "192.168.1.255",
+                "protocol": "ARP",
+                "src_port": None,
+                "dst_port": None,
+                "src_mac": "00:11:22:33:44:55",
+                "length": 42,
+                "tcp_flags": "",
+                "dns_query": None,
+                "payload_text": "",
+            }
+        )
+        packets.append(
+            {
+                "timestamp": ts + 0.5,
+                "src_ip": "192.168.1.1",
+                "dst_ip": "192.168.1.255",
+                "protocol": "ARP",
+                "src_port": None,
+                "dst_port": None,
+                "src_mac": "aa:bb:cc:dd:ee:ff",
+                "length": 42,
+                "tcp_flags": "",
+                "dns_query": None,
+                "payload_text": "",
+            }
+        )
+        ts += 2.0
+
+    if scenario in ("all", "icmp_flood"):
+        for idx in range(35):
+            packets.append(
+                {
+                    "timestamp": ts + (idx * 0.05),
+                    "src_ip": "10.0.0.210",
+                    "dst_ip": "192.168.1.10",
+                    "protocol": "ICMP",
+                    "src_port": None,
+                    "dst_port": None,
+                    "length": 98,
+                    "tcp_flags": "",
+                    "dns_query": None,
+                    "payload_text": "",
+                }
+            )
+        ts += 35 * 0.05 + 2.0
+
     if scenario in ("all", "dns_tunneling"):
         tunnel_queries = [
             "a8f3b9c0192e48b1104e7a889b.tunnel.exfil-c2.net",
@@ -519,6 +576,7 @@ def _build_demo_scenario_packets(scenario: str, base_ts: float) -> List[Dict[str
     if scenario in ("all", "web_exploits"):
         exploits = [
             "GET /login.php?user=admin' OR '1'='1 HTTP/1.1\r\nHost: target.local\r\n\r\n",
+            "GET /search?q=%27%20UNION%20SELECT%20username,password%20FROM%20users-- HTTP/1.1\r\nHost: target.local\r\n\r\n",
             "GET /comment?text=<script>alert(document.cookie)</script> HTTP/1.1\r\nHost: target.local\r\n\r\n",
             "GET /download?file=../../../../etc/passwd HTTP/1.1\r\nHost: target.local\r\n\r\n",
             "POST /api/ping HTTP/1.1\r\nHost: target.local\r\n\r\nip=127.0.0.1; whoami",

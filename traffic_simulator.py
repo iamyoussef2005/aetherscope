@@ -428,6 +428,8 @@ def main():
             "warmup",
             "syn_flood",
             "port_scan",
+            "arp_spoofing",
+            "icmp_flood",
             "volume_spike",
             "dns_tunneling",
             "web_exploits",

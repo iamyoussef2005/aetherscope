@@ -320,136 +320,224 @@ class DatabaseManager:
             return [dict(row) for row in cursor.fetchall()]
 
     def get_recent_alerts(
-        self, limit: int = 50, severity: Optional[str] = None
+        self,
+        limit: int = 50,
+        severity: Optional[str] = None,
+        alert_type: Optional[str] = None,
+        source_ip_query: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Fetches recent security alerts with optional severity filtering."""
+        """Fetches recent security alerts with optional severity, type, and IP filters."""
+        clauses: List[str] = []
+        params: List[Any] = []
+
+        if severity and severity.upper() != "ALL":
+            clauses.append("severity = ?")
+            params.append(severity.upper())
+
+        if alert_type and alert_type.upper() != "ALL":
+            clauses.append("alert_type = ?")
+            params.append(alert_type)
+
+        if source_ip_query and source_ip_query.strip():
+            clauses.append("(source_ip LIKE ? OR COALESCE(target_ip, '') LIKE ?)")
+            pattern = f"%{source_ip_query.strip()}%"
+            params.extend([pattern, pattern])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+
         with self.get_connection() as conn:
-            if severity and severity.upper() != "ALL":
+            cursor = conn.execute(
+                f"""
+                SELECT id, timestamp, alert_type, severity, source_ip, target_ip, target_port, description, details_json
+                FROM anomalies
+                {where_sql}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_distinct_alert_types(self) -> List[str]:
+        """Returns sorted distinct alert types currently stored in the database."""
+        with self.get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT DISTINCT alert_type FROM anomalies ORDER BY alert_type ASC"
+            )
+            return [str(row["alert_type"]) for row in cursor.fetchall()]
+
+    def get_traffic_history(
+        self, seconds: Optional[int] = 300
+    ) -> List[Dict[str, Any]]:
+        """Returns time-series metric data within the lookback period (None for all time)."""
+        with self.get_connection() as conn:
+            if seconds is None:
                 cursor = conn.execute(
                     """
-                    SELECT id, timestamp, alert_type, severity, source_ip, target_ip, target_port, description, details_json
-                    FROM anomalies
-                    WHERE severity = ?
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (severity.upper(), limit),
+                    SELECT timestamp, packet_count, byte_count, bandwidth_kbps, syn_count, ack_count
+                    FROM traffic_metrics
+                    ORDER BY timestamp ASC
+                    """
                 )
             else:
+                cutoff_time = time.time() - seconds
                 cursor = conn.execute(
                     """
-                    SELECT id, timestamp, alert_type, severity, source_ip, target_ip, target_port, description, details_json
-                    FROM anomalies
-                    ORDER BY id DESC
+                    SELECT timestamp, packet_count, byte_count, bandwidth_kbps, syn_count, ack_count
+                    FROM traffic_metrics
+                    WHERE timestamp >= ?
+                    ORDER BY timestamp ASC
+                    """,
+                    (cutoff_time,),
+                )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_protocol_distribution(
+        self, seconds: Optional[int] = 300
+    ) -> List[Dict[str, Any]]:
+        """Aggregates packet count and byte volume by protocol (None for all time)."""
+        with self.get_connection() as conn:
+            if seconds is None:
+                cursor = conn.execute(
+                    """
+                    SELECT protocol, COUNT(*) as count, COALESCE(SUM(length), 0) as total_bytes
+                    FROM packets
+                    GROUP BY protocol
+                    ORDER BY count DESC
+                    """
+                )
+            else:
+                cutoff_time = time.time() - seconds
+                cursor = conn.execute(
+                    """
+                    SELECT protocol, COUNT(*) as count, COALESCE(SUM(length), 0) as total_bytes
+                    FROM packets
+                    WHERE timestamp >= ?
+                    GROUP BY protocol
+                    ORDER BY count DESC
+                    """,
+                    (cutoff_time,),
+                )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_top_talkers(
+        self, seconds: Optional[int] = 300, limit: int = 10
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Returns top source IPs and destination IPs by packet volume (None for all time)."""
+        with self.get_connection() as conn:
+            if seconds is None:
+                cursor_src = conn.execute(
+                    """
+                    SELECT src_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
+                    FROM packets
+                    GROUP BY src_ip
+                    ORDER BY packet_count DESC
                     LIMIT ?
                     """,
                     (limit,),
                 )
-            return [dict(row) for row in cursor.fetchall()]
+                top_src = [dict(row) for row in cursor_src.fetchall()]
 
-    def get_traffic_history(
-        self, seconds: int = 300
-    ) -> List[Dict[str, Any]]:
-        """Returns time-series metric data within the given sliding lookback period."""
-        cutoff_time = time.time() - seconds
-        with self.get_connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT timestamp, packet_count, byte_count, bandwidth_kbps, syn_count, ack_count
-                FROM traffic_metrics
-                WHERE timestamp >= ?
-                ORDER BY timestamp ASC
-                """,
-                (cutoff_time,),
-            )
-            return [dict(row) for row in cursor.fetchall()]
+                cursor_dst = conn.execute(
+                    """
+                    SELECT dst_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
+                    FROM packets
+                    GROUP BY dst_ip
+                    ORDER BY packet_count DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                )
+                top_dst = [dict(row) for row in cursor_dst.fetchall()]
+            else:
+                cutoff_time = time.time() - seconds
+                cursor_src = conn.execute(
+                    """
+                    SELECT src_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
+                    FROM packets
+                    WHERE timestamp >= ?
+                    GROUP BY src_ip
+                    ORDER BY packet_count DESC
+                    LIMIT ?
+                    """,
+                    (cutoff_time, limit),
+                )
+                top_src = [dict(row) for row in cursor_src.fetchall()]
 
-    def get_protocol_distribution(
-        self, seconds: int = 300
-    ) -> List[Dict[str, Any]]:
-        """Aggregates packet count and byte volume by protocol."""
-        cutoff_time = time.time() - seconds
-        with self.get_connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT protocol, COUNT(*) as count, COALESCE(SUM(length), 0) as total_bytes
-                FROM packets
-                WHERE timestamp >= ?
-                GROUP BY protocol
-                ORDER BY count DESC
-                """,
-                (cutoff_time,),
-            )
-            return [dict(row) for row in cursor.fetchall()]
-
-    def get_top_talkers(
-        self, seconds: int = 300, limit: int = 10
-    ) -> Dict[str, List[Dict[str, Any]]]:
-        """Returns top source IPs and destination IPs by packet volume."""
-        cutoff_time = time.time() - seconds
-        with self.get_connection() as conn:
-            cursor_src = conn.execute(
-                """
-                SELECT src_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
-                FROM packets
-                WHERE timestamp >= ?
-                GROUP BY src_ip
-                ORDER BY packet_count DESC
-                LIMIT ?
-                """,
-                (cutoff_time, limit),
-            )
-            top_src = [dict(row) for row in cursor_src.fetchall()]
-
-            cursor_dst = conn.execute(
-                """
-                SELECT dst_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
-                FROM packets
-                WHERE timestamp >= ?
-                GROUP BY dst_ip
-                ORDER BY packet_count DESC
-                LIMIT ?
-                """,
-                (cutoff_time, limit),
-            )
-            top_dst = [dict(row) for row in cursor_dst.fetchall()]
+                cursor_dst = conn.execute(
+                    """
+                    SELECT dst_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
+                    FROM packets
+                    WHERE timestamp >= ?
+                    GROUP BY dst_ip
+                    ORDER BY packet_count DESC
+                    LIMIT ?
+                    """,
+                    (cutoff_time, limit),
+                )
+                top_dst = [dict(row) for row in cursor_dst.fetchall()]
 
         return {"top_sources": top_src, "top_destinations": top_dst}
 
-    def get_summary_stats(self, seconds: int = 300) -> Dict[str, Any]:
-        """Computes summary KPI metrics for the specified sliding window."""
-        cutoff_time = time.time() - seconds
+    def get_summary_stats(self, seconds: Optional[int] = 300) -> Dict[str, Any]:
+        """Computes summary KPI metrics for the specified lookback window (None for all time)."""
         with self.get_connection() as conn:
-            # Packet aggregate
-            cursor = conn.execute(
-                """
-                SELECT
-                    COALESCE(COUNT(*), 0) as total_packets,
-                    COALESCE(SUM(length), 0) as total_bytes,
-                    COALESCE(COUNT(DISTINCT src_ip), 0) as unique_sources,
-                    COALESCE(COUNT(DISTINCT dst_ip), 0) as unique_destinations
-                FROM packets
-                WHERE timestamp >= ?
-                """,
-                (cutoff_time,),
-            )
-            pkg_stats = dict(cursor.fetchone())
+            if seconds is None:
+                cursor = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(COUNT(*), 0) as total_packets,
+                        COALESCE(SUM(length), 0) as total_bytes,
+                        COALESCE(COUNT(DISTINCT src_ip), 0) as unique_sources,
+                        COALESCE(COUNT(DISTINCT dst_ip), 0) as unique_destinations
+                    FROM packets
+                    """
+                )
+                pkg_stats = dict(cursor.fetchone())
 
-            # Alert aggregate
-            cursor_alerts = conn.execute(
-                """
-                SELECT
-                    COALESCE(COUNT(*), 0) as total_alerts,
-                    COALESCE(SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END), 0) as critical_alerts,
-                    COALESCE(SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END), 0) as warning_alerts,
-                    COALESCE(SUM(CASE WHEN severity = 'INFO' THEN 1 ELSE 0 END), 0) as info_alerts,
-                    COALESCE(SUM(CASE WHEN alert_type LIKE 'DNS%' OR alert_type LIKE 'WEB%' OR alert_type LIKE 'DATA%' THEN 1 ELSE 0 END), 0) as dpi_threats
-                FROM anomalies
-                WHERE timestamp >= ?
-                """,
-                (cutoff_time,),
-            )
-            alert_stats = dict(cursor_alerts.fetchone())
+                cursor_alerts = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(COUNT(*), 0) as total_alerts,
+                        COALESCE(SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END), 0) as critical_alerts,
+                        COALESCE(SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END), 0) as warning_alerts,
+                        COALESCE(SUM(CASE WHEN severity = 'INFO' THEN 1 ELSE 0 END), 0) as info_alerts,
+                        COALESCE(SUM(CASE WHEN alert_type LIKE 'DNS%' OR alert_type LIKE 'WEB%' OR alert_type LIKE 'DATA%' THEN 1 ELSE 0 END), 0) as dpi_threats
+                    FROM anomalies
+                    """
+                )
+                alert_stats = dict(cursor_alerts.fetchone())
+            else:
+                cutoff_time = time.time() - seconds
+                cursor = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(COUNT(*), 0) as total_packets,
+                        COALESCE(SUM(length), 0) as total_bytes,
+                        COALESCE(COUNT(DISTINCT src_ip), 0) as unique_sources,
+                        COALESCE(COUNT(DISTINCT dst_ip), 0) as unique_destinations
+                    FROM packets
+                    WHERE timestamp >= ?
+                    """,
+                    (cutoff_time,),
+                )
+                pkg_stats = dict(cursor.fetchone())
+
+                cursor_alerts = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(COUNT(*), 0) as total_alerts,
+                        COALESCE(SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END), 0) as critical_alerts,
+                        COALESCE(SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END), 0) as warning_alerts,
+                        COALESCE(SUM(CASE WHEN severity = 'INFO' THEN 1 ELSE 0 END), 0) as info_alerts,
+                        COALESCE(SUM(CASE WHEN alert_type LIKE 'DNS%' OR alert_type LIKE 'WEB%' OR alert_type LIKE 'DATA%' THEN 1 ELSE 0 END), 0) as dpi_threats
+                    FROM anomalies
+                    WHERE timestamp >= ?
+                    """,
+                    (cutoff_time,),
+                )
+                alert_stats = dict(cursor_alerts.fetchone())
 
             # Current estimated bandwidth (last 5 seconds)
             recent_cutoff = time.time() - 5.0

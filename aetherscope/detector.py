@@ -14,11 +14,13 @@ Enterprise-grade, multi-layered threat detection combining:
 """
 
 import collections
+import ipaddress
 import logging
 import math
 import re
 import threading
 import time
+import urllib.parse
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
@@ -179,9 +181,19 @@ class AnomalyDetector:
         # Sliding window state: IP -> deque of timestamps
         self.ip_syn_events: Dict[str, Deque[float]] = defaultdict(deque)
         self.ip_ack_events: Dict[str, Deque[float]] = defaultdict(deque)
+        self.ip_icmp_events: Dict[str, Deque[float]] = defaultdict(deque)
 
         # Port scanning state: IP -> deque of (timestamp, dst_ip, dst_port)
         self.ip_port_probes: Dict[str, Deque[Tuple[float, str, int]]] = defaultdict(deque)
+
+        # ARP cache for spoofing detection: IP -> (mac_address, last_seen_timestamp)
+        self.arp_table: Dict[str, Tuple[str, float]] = {}
+
+        # Bounded LRU TCP stream reassembly buffer:
+        # (src_ip, src_port, dst_ip, dst_port) -> (last_seen_timestamp, buffered_text)
+        self.tcp_streams: collections.OrderedDict[
+            Tuple[str, int, str, int], Tuple[float, str]
+        ] = collections.OrderedDict()
 
         # Volume spike tracking: sliding window of (timestamp, packet_len)
         self.volume_window: Deque[Tuple[float, int]] = deque()
@@ -313,9 +325,11 @@ class AnomalyDetector:
         src_ip = packet.get("src_ip")
         dst_ip = packet.get("dst_ip")
         protocol = str(packet.get("protocol", "")).upper()
+        src_port = packet.get("src_port")
         dst_port = packet.get("dst_port")
         length = int(packet.get("length", 0) or 0)
         tcp_flags = str(packet.get("tcp_flags", "") or "")
+        src_mac = packet.get("src_mac")
         dns_query = packet.get("dns_query")
         payload_text = str(packet.get("payload_text", "") or "")
 
@@ -333,58 +347,107 @@ class AnomalyDetector:
             # 1. Update Sliding Volume Window
             self.volume_window.append((now, length))
 
-            # 2. Layer 7 DPI: DNS Tunneling & Exfiltration Analysis
-            if self.dpi_cfg.dpi_enabled and dns_query:
+            is_trusted_ip = self._is_ip_allowlisted(str(src_ip))
+
+            # 2. Layer 2/3: ARP Spoofing Detection
+            if not is_trusted_ip and protocol == "ARP" and src_mac:
+                arp_alert = self._eval_arp_spoofing(
+                    str(src_ip), str(src_mac), dst_ip, now
+                )
+                if arp_alert:
+                    alerts.append(arp_alert)
+
+            # 3. Layer 7 DPI: DNS Tunneling & Exfiltration Analysis
+            if not is_trusted_ip and self.dpi_cfg.dpi_enabled and dns_query:
                 dns_alert = self._eval_dns_tunneling(
-                    src_ip, dst_ip, str(dns_query), now
+                    str(src_ip), dst_ip, str(dns_query), now
                 )
                 if dns_alert:
                     alerts.append(dns_alert)
 
-            # 3. Layer 7 DPI: Payload Exploits & Credential Leaks
-            if self.dpi_cfg.dpi_enabled and payload_text:
-                # 3a. Web Exploit Signatures
+            # 4. Layer 7 DPI: Payload Exploits (with Normalization & TCP Stream Reassembly) & Credential Leaks
+            if not is_trusted_ip and self.dpi_cfg.dpi_enabled and payload_text:
+                stream_buffer: Optional[str] = None
+                if (
+                    self.dpi_cfg.tcp_stream_reassembly_enabled
+                    and protocol == "TCP"
+                    and src_port is not None
+                    and dst_port is not None
+                ):
+                    flow_key = (
+                        str(src_ip),
+                        int(src_port),
+                        str(dst_ip or "0.0.0.0"),
+                        int(dst_port),
+                    )
+                    prev_entry = self.tcp_streams.get(flow_key)
+                    prev_buf = prev_entry[1] if prev_entry is not None else ""
+                    max_bytes = max(256, self.dpi_cfg.tcp_stream_max_bytes)
+                    combined = (prev_buf + payload_text)[-max_bytes:]
+                    self.tcp_streams[flow_key] = (now, combined)
+                    self.tcp_streams.move_to_end(flow_key)
+                    max_flows = max(1, self.dpi_cfg.tcp_stream_max_flows)
+                    while len(self.tcp_streams) > max_flows:
+                        self.tcp_streams.popitem(last=False)
+                    if prev_buf:
+                        stream_buffer = combined
+
+                # 4a. Web Exploit Signatures
                 if self.dpi_cfg.enable_exploit_signatures:
                     exploit_alert = self._eval_payload_exploits(
-                        src_ip, dst_ip, dst_port, payload_text, now
+                        str(src_ip),
+                        dst_ip,
+                        dst_port,
+                        payload_text,
+                        now,
+                        stream_payload=stream_buffer,
                     )
                     if exploit_alert:
                         alerts.append(exploit_alert)
 
-                # 3b. Cleartext Credential Leakage
+                # 4b. Cleartext Credential Leakage
                 if self.dpi_cfg.enable_credential_leak_detection:
                     cred_alert = self._eval_credential_leaks(
-                        src_ip, dst_ip, dst_port, payload_text, now
+                        str(src_ip), dst_ip, dst_port, payload_text, now
                     )
                     if cred_alert:
                         alerts.append(cred_alert)
 
-            # 4. Layer 4: TCP Protocol State Analysis
-            if protocol == "TCP":
+            # 5. Layer 4: TCP Protocol State Analysis
+            if not is_trusted_ip and protocol == "TCP":
                 is_syn = "S" in tcp_flags and "A" not in tcp_flags
                 is_ack = "A" in tcp_flags
 
                 if is_syn:
-                    self.ip_syn_events[src_ip].append(now)
-                    syn_alert = self._eval_syn_flood(src_ip, dst_ip, dst_port, now)
+                    self.ip_syn_events[str(src_ip)].append(now)
+                    syn_alert = self._eval_syn_flood(str(src_ip), dst_ip, dst_port, now)
                     if syn_alert:
                         alerts.append(syn_alert)
 
                 if is_ack:
-                    self.ip_ack_events[src_ip].append(now)
+                    self.ip_ack_events[str(src_ip)].append(now)
 
-            # 5. Layer 4: Port Scan Probing (TCP SYN / UDP)
-            if dst_port is not None and (
-                (protocol == "TCP" and "S" in tcp_flags) or protocol == "UDP"
+            # 6. Layer 3: ICMP Flood Analysis
+            if not is_trusted_ip and protocol == "ICMP":
+                self.ip_icmp_events[str(src_ip)].append(now)
+                icmp_alert = self._eval_icmp_flood(str(src_ip), dst_ip, now)
+                if icmp_alert:
+                    alerts.append(icmp_alert)
+
+            # 7. Layer 4: Port Scan Probing (TCP SYN / UDP)
+            if (
+                not is_trusted_ip
+                and dst_port is not None
+                and ((protocol == "TCP" and "S" in tcp_flags) or protocol == "UDP")
             ):
-                self.ip_port_probes[src_ip].append(
+                self.ip_port_probes[str(src_ip)].append(
                     (now, dst_ip or "0.0.0.0", int(dst_port))
                 )
-                scan_alert = self._eval_port_scan(src_ip, now)
+                scan_alert = self._eval_port_scan(str(src_ip), now)
                 if scan_alert:
                     alerts.append(scan_alert)
 
-            # 6. Periodic Baseline Sampling & Volume Evaluation (every 1.5s)
+            # 8. Periodic Baseline Sampling & Volume Evaluation (every 1.5s)
             if now - self.last_periodic_eval_time >= 1.5:
                 self._update_online_baselines(now)
                 volume_alert = self._eval_volume_spike(now)
@@ -392,7 +455,7 @@ class AnomalyDetector:
                     alerts.append(volume_alert)
                 self.last_periodic_eval_time = now
 
-            # 7. Sliding Window Cleanup
+            # 9. Sliding Window Cleanup
             if now - self.last_cleanup_time >= self.cfg.cleanup_interval_seconds:
                 self._prune_stale_data(now)
                 self.last_cleanup_time = now
@@ -407,6 +470,53 @@ class AnomalyDetector:
 
         return alert_dicts
 
+    def _is_ip_allowlisted(self, ip: str) -> bool:
+        """Checks whether a source IP matches the configured allowlist (exact or CIDR)."""
+        allowlist = self.cfg.allowlist_ips
+        if not allowlist:
+            return False
+        if ip in allowlist:
+            return True
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        for entry in allowlist:
+            cleaned = entry.strip()
+            if not cleaned:
+                continue
+            if "/" in cleaned:
+                try:
+                    if addr in ipaddress.ip_network(cleaned, strict=False):
+                        return True
+                except ValueError:
+                    continue
+        return False
+
+    def _is_domain_allowlisted(self, clean_domain: str) -> bool:
+        """Checks whether a normalized DNS domain matches the configured domain allowlist."""
+        for entry in self.dpi_cfg.allowlist_domains:
+            dom = entry.lower().strip().rstrip(".")
+            if dom and (clean_domain == dom or clean_domain.endswith(f".{dom}")):
+                return True
+        return False
+
+    @staticmethod
+    def _normalize_payload(payload: str) -> str:
+        """
+        Applies bounded URL decoding (up to 2 passes) to counter percent-encoding
+        evasion (e.g., %27%20UNION%20SELECT or double-encoded XSS) with a fast-path check.
+        """
+        if "%" not in payload and "+" not in payload:
+            return payload
+        normalized = payload
+        for _ in range(2):
+            decoded = urllib.parse.unquote_plus(normalized)
+            if decoded == normalized:
+                break
+            normalized = decoded
+        return normalized
+
     # =========================================================================
     # DPI Engine: DNS Tunneling & Exfiltration Detection
     # =========================================================================
@@ -420,7 +530,7 @@ class AnomalyDetector:
         - FQDN length anomaly combined with entropy or suspicious label characteristics
         """
         clean_domain = dns_query.lower().strip().rstrip(".")
-        if not clean_domain:
+        if not clean_domain or self._is_domain_allowlisted(clean_domain):
             return None
         labels = [lbl for lbl in clean_domain.split(".") if lbl]
         if not labels:
@@ -500,46 +610,64 @@ class AnomalyDetector:
         dst_port: Optional[int],
         payload: str,
         now: float,
+        stream_payload: Optional[str] = None,
     ) -> Optional[AnomalyAlert]:
-        """Inspects application payloads for known attack signatures (SQLi, XSS, RCE, Log4j)."""
-        for attack_name, pattern in self.exploit_patterns.items():
-            match = pattern.search(payload)
-            if match:
-                dedup_key = (f"EXPLOIT_{attack_name}", src_ip)
-                if self._is_cooling_down(dedup_key, now):
-                    return None
+        """
+        Inspects application payloads (raw, URL-decoded normalized, and optionally
+        reassembled TCP stream buffers) for known attack signatures.
+        """
+        candidates: List[Tuple[str, str]] = [("RAW", payload)]
+        normalized = self._normalize_payload(payload)
+        if normalized != payload:
+            candidates.append(("URL_NORMALIZED", normalized))
+        if stream_payload is not None and stream_payload != payload:
+            candidates.append(("TCP_STREAM_REASSEMBLED", stream_payload))
+            norm_stream = self._normalize_payload(stream_payload)
+            if norm_stream != stream_payload:
+                candidates.append(("TCP_STREAM_NORMALIZED", norm_stream))
 
-                self.alert_cooldown_map[dedup_key] = now
-                matched_snippet = match.group(0)[:60]
-                severity = (
-                    "CRITICAL"
-                    if attack_name in ("LOG4SHELL_JNDI", "COMMAND_INJECTION")
-                    else "WARNING"
-                )
+        for inspection_source, text in candidates:
+            for attack_name, pattern in self.exploit_patterns.items():
+                match = pattern.search(text)
+                if match:
+                    dedup_key = (f"EXPLOIT_{attack_name}", src_ip)
+                    if self._is_cooling_down(dedup_key, now):
+                        return None
 
-                desc = (
-                    f"Layer 7 Web Exploit attempt detected ({attack_name}) from {src_ip}: "
-                    f"Signature match: '{matched_snippet}'"
-                )
-                if dst_ip and dst_port:
-                    desc += f" targeting {dst_ip}:{dst_port}"
+                    self.alert_cooldown_map[dedup_key] = now
+                    matched_snippet = match.group(0)[:60]
+                    severity = (
+                        "CRITICAL"
+                        if attack_name in ("LOG4SHELL_JNDI", "COMMAND_INJECTION")
+                        else "WARNING"
+                    )
 
-                logger.warning(f"[DPI ALERT] {desc}")
-                return AnomalyAlert(
-                    alert_type=f"WEB_EXPLOIT_{attack_name}",
-                    severity=severity,
-                    source_ip=src_ip,
-                    target_ip=dst_ip,
-                    target_port=dst_port,
-                    description=desc,
-                    timestamp=now,
-                    details={
-                        "detection_mode": "DPI_SIGNATURE_MATCH",
-                        "exploit_type": attack_name,
-                        "matched_signature": matched_snippet,
-                        "payload_sample": payload[:120],
-                    },
-                )
+                    desc = (
+                        f"Layer 7 Web Exploit attempt detected ({attack_name}) from {src_ip}: "
+                        f"Signature match: '{matched_snippet}'"
+                    )
+                    if inspection_source != "RAW":
+                        desc += f" [{inspection_source}]"
+                    if dst_ip and dst_port:
+                        desc += f" targeting {dst_ip}:{dst_port}"
+
+                    logger.warning(f"[DPI ALERT] {desc}")
+                    return AnomalyAlert(
+                        alert_type=f"WEB_EXPLOIT_{attack_name}",
+                        severity=severity,
+                        source_ip=src_ip,
+                        target_ip=dst_ip,
+                        target_port=dst_port,
+                        description=desc,
+                        timestamp=now,
+                        details={
+                            "detection_mode": "DPI_SIGNATURE_MATCH",
+                            "inspection_source": inspection_source,
+                            "exploit_type": attack_name,
+                            "matched_signature": matched_snippet,
+                            "payload_sample": text[:120],
+                        },
+                    )
         return None
 
     # =========================================================================
@@ -651,8 +779,110 @@ class AnomalyDetector:
                 self.syn_rate_profiler.update(syn_rate)
 
     # =========================================================================
-    # Detection Rules (Layer 4 Statistical Anomaly Scoring)
+    # Detection Rules (Layer 2/3/4 Protocol & Statistical Anomaly Scoring)
     # =========================================================================
+
+    def _eval_arp_spoofing(
+        self,
+        src_ip: str,
+        src_mac: str,
+        dst_ip: Optional[str],
+        now: float,
+    ) -> Optional[AnomalyAlert]:
+        """Detects conflicting MAC-to-IP bindings indicative of ARP spoofing/poisoning."""
+        normalized_mac = src_mac.strip().lower()
+        if not normalized_mac:
+            return None
+
+        existing = self.arp_table.get(src_ip)
+        self.arp_table[src_ip] = (normalized_mac, now)
+
+        if existing is None:
+            return None
+
+        prev_mac, prev_ts = existing
+        if prev_mac == normalized_mac:
+            return None
+
+        if (now - prev_ts) > self.cfg.arp_spoof_window_seconds:
+            return None
+
+        dedup_key = ("ARP_SPOOFING", src_ip)
+        if self._is_cooling_down(dedup_key, now):
+            return None
+
+        self.alert_cooldown_map[dedup_key] = now
+        desc = (
+            f"ARP Spoofing / MAC conflict detected for IP {src_ip}: "
+            f"MAC changed from {prev_mac} to {normalized_mac}"
+        )
+        logger.warning(f"[ALERT] {desc}")
+        return AnomalyAlert(
+            alert_type="ARP_SPOOFING",
+            severity="CRITICAL",
+            source_ip=src_ip,
+            target_ip=dst_ip,
+            target_port=None,
+            description=desc,
+            timestamp=now,
+            details={
+                "detection_mode": "L2_ARP_CONFLICT",
+                "previous_mac": prev_mac,
+                "new_mac": normalized_mac,
+                "window_seconds": self.cfg.arp_spoof_window_seconds,
+            },
+        )
+
+    def _eval_icmp_flood(
+        self,
+        src_ip: str,
+        dst_ip: Optional[str],
+        now: float,
+    ) -> Optional[AnomalyAlert]:
+        """Detects high-rate ICMP Echo/Ping floods within the sliding window."""
+        window_start = now - self.cfg.sliding_window_seconds
+        icmp_queue = self.ip_icmp_events[src_ip]
+        icmp_count = sum(1 for ts in icmp_queue if ts >= window_start)
+        duration = max(self.cfg.sliding_window_seconds, 1.0)
+        icmp_rate = icmp_count / duration
+
+        is_anomaly = (
+            icmp_count >= self.cfg.icmp_flood_min_count
+            and icmp_rate >= self.cfg.icmp_rate_per_sec_threshold
+        )
+        if not is_anomaly:
+            return None
+
+        dedup_key = ("ICMP_FLOOD", src_ip)
+        if self._is_cooling_down(dedup_key, now):
+            return None
+
+        self.alert_cooldown_map[dedup_key] = now
+        severity = (
+            "CRITICAL" if icmp_count >= (self.cfg.icmp_flood_min_count * 2) else "WARNING"
+        )
+        desc = (
+            f"ICMP Flood detected from {src_ip}: {icmp_count} ICMP packets "
+            f"({icmp_rate:.1f} pkts/s in {self.cfg.sliding_window_seconds}s)"
+        )
+        if dst_ip:
+            desc += f" targeting {dst_ip}"
+        logger.warning(f"[ALERT] {desc}")
+        return AnomalyAlert(
+            alert_type="ICMP_FLOOD",
+            severity=severity,
+            source_ip=src_ip,
+            target_ip=dst_ip,
+            target_port=None,
+            description=desc,
+            timestamp=now,
+            details={
+                "detection_mode": "STATIC_THRESHOLD",
+                "icmp_count": icmp_count,
+                "icmp_rate_per_sec": round(icmp_rate, 2),
+                "window_seconds": self.cfg.sliding_window_seconds,
+            },
+        )
 
     def _eval_syn_flood(
         self,
@@ -958,6 +1188,33 @@ class AnomalyDetector:
         for ip in stale_probe_ips:
             del self.ip_port_probes[ip]
 
+        # Prune ICMP Events
+        stale_icmp_ips = []
+        for ip, icmp_q in self.ip_icmp_events.items():
+            while icmp_q and icmp_q[0] < cutoff:
+                icmp_q.popleft()
+            if not icmp_q:
+                stale_icmp_ips.append(ip)
+        for ip in stale_icmp_ips:
+            del self.ip_icmp_events[ip]
+
+        # Prune Stale TCP Stream Buffers
+        stale_streams = [
+            flow_key
+            for flow_key, (ts, _) in self.tcp_streams.items()
+            if ts < cutoff
+        ]
+        for flow_key in stale_streams:
+            del self.tcp_streams[flow_key]
+
+        # Prune Stale ARP Bindings
+        arp_cutoff = now - self.cfg.arp_spoof_window_seconds
+        stale_arp_ips = [
+            ip for ip, (_, ts) in self.arp_table.items() if ts < arp_cutoff
+        ]
+        for ip in stale_arp_ips:
+            del self.arp_table[ip]
+
         # Prune Alert Cooldowns
         cooldown_cutoff = now - (self.cfg.alert_cooldown_seconds * 2)
         stale_keys = [
@@ -986,7 +1243,10 @@ class AnomalyDetector:
             )
             self.ip_syn_events.clear()
             self.ip_ack_events.clear()
+            self.ip_icmp_events.clear()
             self.ip_port_probes.clear()
+            self.arp_table.clear()
+            self.tcp_streams.clear()
             self.volume_window.clear()
             self.alert_cooldown_map.clear()
             logger.info("AetherScope anomaly baselines and state tables reset.")

@@ -458,10 +458,34 @@ with st.sidebar:
             value=app_cfg.dpi.enable_credential_leak_detection,
             disabled=not is_admin,
         )
+        stream_reassembly = st.checkbox(
+            "TCP Stream Reassembly (Anti-Segmentation)",
+            value=app_cfg.dpi.tcp_stream_reassembly_enabled,
+            disabled=not is_admin,
+        )
+        allow_ips_str = st.text_input(
+            "Trusted Source IPs / CIDRs (CSV)",
+            value=", ".join(app_cfg.thresholds.allowlist_ips),
+            placeholder="e.g. 10.0.0.5, 192.168.10.0/24",
+            disabled=not is_admin,
+        )
+        allow_domains_str = st.text_input(
+            "Trusted DNS Domains (CSV)",
+            value=", ".join(app_cfg.dpi.allowlist_domains),
+            placeholder="e.g. amazonaws.com, internal.corp",
+            disabled=not is_admin,
+        )
         if is_admin:
             app_cfg.dpi.dns_entropy_threshold = entropy_th
             app_cfg.dpi.enable_exploit_signatures = exploit_sigs
             app_cfg.dpi.enable_credential_leak_detection = cred_leaks
+            app_cfg.dpi.tcp_stream_reassembly_enabled = stream_reassembly
+            app_cfg.thresholds.allowlist_ips = [
+                item.strip() for item in allow_ips_str.split(",") if item.strip()
+            ]
+            app_cfg.dpi.allowlist_domains = [
+                item.strip() for item in allow_domains_str.split(",") if item.strip()
+            ]
 
     st.divider()
 
@@ -500,14 +524,18 @@ with st.sidebar:
             if wh_fmt is not None:
                 app_cfg.notifier.webhook_format = wh_fmt
             if trimmed_wh_url:
-                if is_valid_webhook_url(trimmed_wh_url):
+                if is_valid_webhook_url(
+                    trimmed_wh_url,
+                    allow_private=app_cfg.notifier.allow_private_webhooks,
+                ):
                     app_cfg.notifier.webhook_url = trimmed_wh_url
                     app_cfg.notifier.webhook_enabled = enable_webhook
                 else:
                     app_cfg.notifier.webhook_enabled = False
                     st.warning(
-                        "Invalid Webhook URL: must use http:// or https:// with a valid host. "
-                        "Webhook alerts were not enabled."
+                        "Invalid or blocked Webhook URL: must use http:// or https:// and a public host "
+                        "(private/localhost targets are blocked for SSRF protection unless "
+                        "AETHERSCOPE_ALLOW_PRIVATE_WEBHOOKS=true)."
                     )
             else:
                 app_cfg.notifier.webhook_url = None
@@ -571,9 +599,10 @@ with st.sidebar:
                         "Enable a valid Webhook or Syslog channel before sending a test notification."
                     )
                 elif app_cfg.notifier.webhook_enabled and not is_valid_webhook_url(
-                    app_cfg.notifier.webhook_url
+                    app_cfg.notifier.webhook_url,
+                    allow_private=app_cfg.notifier.allow_private_webhooks,
                 ):
-                    st.warning("Cannot send test webhook: Webhook URL is invalid.")
+                    st.warning("Cannot send test webhook: Webhook URL is invalid or blocked.")
                 else:
                     test_alert = {
                         "alert_type": "TEST_SECURITY_ALERT",
@@ -600,22 +629,24 @@ with st.sidebar:
 
     # Telemetry Settings (available to both Admin and Analyst)
     st.subheader("⚙️ Analysis Settings")
-    lookback_options = {
+    lookback_options: Dict[str, Optional[int]] = {
         "1 Minute": 60,
         "5 Minutes": 300,
         "15 Minutes": 900,
         "30 Minutes": 1800,
         "1 Hour": 3600,
+        "All Time": None,
     }
     lookback_selection = st.selectbox(
         "Analytics Lookback Window",
         options=list(lookback_options.keys()),
         index=1,
+        key="lookback_window_select",
     )
     lookback_label: str = (
         lookback_selection if lookback_selection is not None else "5 Minutes"
     )
-    lookback_seconds = lookback_options.get(lookback_label, 300)
+    lookback_seconds: Optional[int] = lookback_options.get(lookback_label, 300)
 
     refresh_rate = st.slider(
         "Auto-Refresh (Seconds)",
@@ -786,6 +817,11 @@ with st.expander(
     "📦 Offline PCAP Upload & Demo Replay (No Root Required)",
     expanded=(summary["total_packets"] == 0),
 ):
+    if not is_admin:
+        st.info(
+            "🔒 **SOC Administrator** privileges are required to ingest PCAP files or trigger Demo Replay."
+        )
+
     col_pcap, col_demo = st.columns(2)
 
     with col_pcap:
@@ -793,6 +829,7 @@ with st.expander(
         uploaded_pcap = st.file_uploader(
             "Upload packet capture file",
             type=["pcap", "pcapng"],
+            disabled=not is_admin,
             help="Analyzes captured frames offline using Scapy PcapReader without raw sockets.",
         )
         if not SCAPY_AVAILABLE:
@@ -804,45 +841,49 @@ with st.expander(
                 "🔬 Analyze Uploaded PCAP",
                 type="primary",
                 use_container_width=True,
+                disabled=not is_admin,
             ):
-                suffix = Path(uploaded_pcap.name).suffix or ".pcap"
-                progress_bar = st.progress(0.0, text="Parsing PCAP file...")
-                tmp_path: Optional[Path] = None
-                try:
-                    with tempfile.NamedTemporaryFile(
-                        delete=False, suffix=suffix
-                    ) as tmp_file:
-                        tmp_file.write(uploaded_pcap.getbuffer())
-                        tmp_path = Path(tmp_file.name)
+                if is_admin:
+                    suffix = Path(uploaded_pcap.name).suffix or ".pcap"
+                    progress_bar = st.progress(0.0, text="Parsing PCAP file...")
+                    tmp_path: Optional[Path] = None
+                    try:
+                        with tempfile.NamedTemporaryFile(
+                            delete=False, suffix=suffix
+                        ) as tmp_file:
+                            tmp_file.write(uploaded_pcap.getbuffer())
+                            tmp_path = Path(tmp_file.name)
 
-                    def _pcap_progress(pkts: int, alts: int) -> None:
-                        progress_bar.progress(
-                            0.6,
-                            text=f"Processed {pkts:,} packets ({alts} alerts)...",
+                        def _pcap_progress(pkts: int, alts: int) -> None:
+                            progress_bar.progress(
+                                0.6,
+                                text=f"Processed {pkts:,} packets ({alts} alerts)...",
+                            )
+
+                        result = ingest_pcap(
+                            tmp_path,
+                            detector=detector,
+                            db=db,
+                            progress_callback=_pcap_progress,
                         )
-
-                    result = ingest_pcap(
-                        tmp_path,
-                        detector=detector,
-                        db=db,
-                        progress_callback=_pcap_progress,
-                    )
-                    progress_bar.progress(1.0, text="PCAP analysis complete.")
-                    st.session_state["last_ingestion_summary"] = {
-                        "mode": "PCAP",
-                        "label": uploaded_pcap.name,
-                        **result,
-                    }
-                    st.toast(
-                        f"Ingested {result['packets_ingested']:,} packets from {uploaded_pcap.name}.",
-                        icon="📦",
-                    )
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Failed to ingest PCAP '{uploaded_pcap.name}': {exc}")
-                finally:
-                    if tmp_path is not None and tmp_path.exists():
-                        tmp_path.unlink(missing_ok=True)
+                        progress_bar.progress(1.0, text="PCAP analysis complete.")
+                        st.session_state["last_ingestion_summary"] = {
+                            "mode": "PCAP",
+                            "label": uploaded_pcap.name,
+                            **result,
+                        }
+                        # Ensure historical PCAP timestamps are immediately visible
+                        st.session_state["lookback_window_select"] = "All Time"
+                        st.toast(
+                            f"Ingested {result['packets_ingested']:,} packets from {uploaded_pcap.name}.",
+                            icon="📦",
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Failed to ingest PCAP '{uploaded_pcap.name}': {exc}")
+                    finally:
+                        if tmp_path is not None and tmp_path.exists():
+                            tmp_path.unlink(missing_ok=True)
 
     with col_demo:
         st.markdown("#### 🎯 One-Click Demo Replay Scenarios")
@@ -850,6 +891,7 @@ with st.expander(
             "Replay Scenario",
             options=list(VALID_DEMO_SCENARIOS),
             index=0,
+            disabled=not is_admin,
             help="Generates synthetic multi-layer traffic and attacks directly into the engine.",
         )
         btn_col1, btn_col2 = st.columns(2)
@@ -857,16 +899,18 @@ with st.expander(
             "▶️ Run Selected Scenario",
             type="primary",
             use_container_width=True,
+            disabled=not is_admin,
         )
         run_full_demo = btn_col2.button(
             "🚀 Full Multi-Attack Demo",
             use_container_width=True,
+            disabled=not is_admin,
         )
 
         target_scenario: Optional[str] = None
-        if run_full_demo:
+        if is_admin and run_full_demo:
             target_scenario = "all"
-        elif run_selected:
+        elif is_admin and run_selected:
             target_scenario = scenario_choice
 
         if target_scenario is not None:
@@ -1033,15 +1077,56 @@ with col_chart2:
 
 st.markdown("### 🚨 Threat Detection & Incident Feed")
 
-col_flt1, _ = st.columns([1, 3])
+alert_types_list = ["ALL"] + db.get_distinct_alert_types()
+col_flt1, col_flt2, col_flt3, col_exp1, col_exp2 = st.columns([1, 1.3, 1.5, 0.9, 0.9])
 with col_flt1:
     sev_filter = st.selectbox(
         "Filter by Severity",
         options=["ALL", "CRITICAL", "WARNING", "INFO"],
         index=0,
     )
+with col_flt2:
+    type_filter = st.selectbox(
+        "Filter by Alert Type",
+        options=alert_types_list,
+        index=0,
+    )
+with col_flt3:
+    ip_search = st.text_input(
+        "Search Source / Target IP",
+        value="",
+        placeholder="e.g. 192.168.1.",
+    )
 
-alerts = db.get_recent_alerts(limit=50, severity=sev_filter)
+alerts = db.get_recent_alerts(
+    limit=100,
+    severity=sev_filter,
+    alert_type=type_filter,
+    source_ip_query=ip_search,
+)
+
+with col_exp1:
+    st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+    alerts_csv = pd.DataFrame(alerts).to_csv(index=False) if alerts else ""
+    st.download_button(
+        "📥 Alerts CSV",
+        data=alerts_csv,
+        file_name="aetherscope_alerts.csv",
+        mime="text/csv",
+        disabled=not alerts,
+        use_container_width=True,
+    )
+with col_exp2:
+    st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+    alerts_json = json.dumps(alerts, indent=2) if alerts else "[]"
+    st.download_button(
+        "📥 Alerts JSON",
+        data=alerts_json,
+        file_name="aetherscope_alerts.json",
+        mime="application/json",
+        disabled=not alerts,
+        use_container_width=True,
+    )
 
 if alerts:
     for a in alerts:
@@ -1212,6 +1297,12 @@ with tab2:
             )
         df_dns = pd.DataFrame(dns_data)
         st.dataframe(df_dns, use_container_width=True, height=280, hide_index=True)
+        st.download_button(
+            "📥 Export DNS Forensics (CSV)",
+            data=df_dns.to_csv(index=False),
+            file_name="aetherscope_dns_forensics.csv",
+            mime="text/csv",
+        )
     else:
         st.info(
             "No DNS queries captured yet. Run a Demo Replay, upload a PCAP, or capture live DNS flows."

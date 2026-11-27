@@ -438,6 +438,138 @@ class TestAnomalyDetector(unittest.TestCase):
         self.assertEqual(self.detector.pkt_rate_profiler.count, 0)
         self.assertFalse(self.detector.is_calibrated())
 
+    def test_url_encoded_evasion_and_tcp_stream_reassembly(self) -> None:
+        """Detects URL-encoded exploits and multi-packet segmented TCP payloads."""
+        now = 1_700_000_000.0
+
+        # 1. URL-encoded SQL injection (%27%20UNION%20SELECT)
+        encoded_sqli = self.detector.process_packet({
+            "timestamp": now,
+            "src_ip": "10.9.9.10",
+            "dst_ip": "192.168.1.10",
+            "protocol": "TCP",
+            "src_port": 44111,
+            "dst_port": 80,
+            "length": 200,
+            "tcp_flags": "PA",
+            "payload_text": "GET /search?q=%27%20UNION%20SELECT%20username,password%20FROM%20users-- HTTP/1.1",
+        })
+        self.assertEqual(len(encoded_sqli), 1)
+        self.assertEqual(encoded_sqli[0]["alert_type"], "WEB_EXPLOIT_SQL_INJECTION")
+        self.assertEqual(encoded_sqli[0]["details"]["inspection_source"], "URL_NORMALIZED")
+
+        # 2. Segmented XSS split across two TCP packets on the same 4-tuple
+        seg1 = self.detector.process_packet({
+            "timestamp": now + 0.1,
+            "src_ip": "10.9.9.11",
+            "dst_ip": "192.168.1.10",
+            "protocol": "TCP",
+            "src_port": 44222,
+            "dst_port": 80,
+            "length": 120,
+            "tcp_flags": "PA",
+            "payload_text": "GET /comment?msg=<scr",
+        })
+        self.assertEqual(seg1, [])
+
+        seg2 = self.detector.process_packet({
+            "timestamp": now + 0.2,
+            "src_ip": "10.9.9.11",
+            "dst_ip": "192.168.1.10",
+            "protocol": "TCP",
+            "src_port": 44222,
+            "dst_port": 80,
+            "length": 140,
+            "tcp_flags": "PA",
+            "payload_text": "ipt>alert(1)</script> HTTP/1.1",
+        })
+        self.assertEqual(len(seg2), 1)
+        self.assertEqual(seg2[0]["alert_type"], "WEB_EXPLOIT_CROSS_SITE_SCRIPTING")
+        self.assertEqual(seg2[0]["details"]["inspection_source"], "TCP_STREAM_REASSEMBLED")
+
+    def test_arp_spoofing_and_icmp_flood_detection(self) -> None:
+        """Detects conflicting MACs on ARP (ARP Spoofing) and rapid ICMP bursts (ICMP Flood)."""
+        now = 1_700_000_000.0
+
+        # ARP Spoofing: IP 192.168.1.1 changes MAC from 00:11:22:33:44:55 to aa:bb:cc:dd:ee:ff
+        arp1 = self.detector.process_packet({
+            "timestamp": now,
+            "src_ip": "192.168.1.1",
+            "dst_ip": "192.168.1.255",
+            "protocol": "ARP",
+            "src_mac": "00:11:22:33:44:55",
+            "length": 42,
+        })
+        self.assertEqual(arp1, [])
+
+        arp2 = self.detector.process_packet({
+            "timestamp": now + 1.0,
+            "src_ip": "192.168.1.1",
+            "dst_ip": "192.168.1.255",
+            "protocol": "ARP",
+            "src_mac": "aa:bb:cc:dd:ee:ff",
+            "length": 42,
+        })
+        self.assertEqual(len(arp2), 1)
+        self.assertEqual(arp2[0]["alert_type"], "ARP_SPOOFING")
+        self.assertEqual(arp2[0]["severity"], "CRITICAL")
+
+        # ICMP Flood: 30 rapid pings within sliding window
+        icmp_alerts = []
+        for idx in range(30):
+            icmp_alerts.extend(
+                self.detector.process_packet({
+                    "timestamp": now + 2.0 + (idx * 0.05),
+                    "src_ip": "10.0.0.210",
+                    "dst_ip": "192.168.1.1",
+                    "protocol": "ICMP",
+                    "length": 98,
+                })
+            )
+        floods = [a for a in icmp_alerts if a["alert_type"] == "ICMP_FLOOD"]
+        self.assertGreaterEqual(len(floods), 1)
+        self.assertEqual(floods[0]["source_ip"], "10.0.0.210")
+
+    def test_ip_and_domain_allowlist(self) -> None:
+        """Trusted IPs/CIDRs and allowlisted DNS domains must not raise alerts."""
+        det = AnomalyDetector(
+            thresholds=AnomalyThresholds(
+                allowlist_ips=["10.50.0.0/24", "192.168.99.5"],
+            ),
+            dpi_cfg=DPIConfig(
+                dpi_enabled=True,
+                allowlist_domains=["trusted-cdn.net"],
+            ),
+        )
+        now = 1_700_000_000.0
+
+        # Allowlisted CIDR source sending SQLi payload -> suppressed
+        res_ip = det.process_packet({
+            "timestamp": now,
+            "src_ip": "10.50.0.42",
+            "dst_ip": "192.168.1.1",
+            "protocol": "TCP",
+            "src_port": 50000,
+            "dst_port": 80,
+            "length": 200,
+            "tcp_flags": "PA",
+            "payload_text": "GET /?q=1 UNION SELECT * FROM users--",
+        })
+        self.assertEqual(res_ip, [])
+
+        # Allowlisted domain with high-entropy subdomain -> suppressed
+        res_dom = det.process_packet({
+            "timestamp": now + 0.1,
+            "src_ip": "192.168.1.77",
+            "dst_ip": "8.8.8.8",
+            "protocol": "UDP",
+            "src_port": 51111,
+            "dst_port": 53,
+            "length": 120,
+            "dns_query": "a8f3b9c0192e48b1104e7a889b.assets.trusted-cdn.net",
+        })
+        self.assertEqual(res_dom, [])
+
 
 class TestDatabaseManager(unittest.TestCase):
     """Tests SQLite persistence layer and query functions."""

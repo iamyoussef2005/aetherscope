@@ -8,6 +8,7 @@ Asynchronous alert dispatching subsystem supporting:
 """
 
 import datetime
+import ipaddress
 import json
 import logging
 import os
@@ -26,10 +27,51 @@ from aetherscope.config import NotifierConfig, config
 logger = logging.getLogger("AetherScope.Notifier")
 
 
-def is_valid_webhook_url(url: Optional[str]) -> bool:
+def _is_disallowed_ip(ip_str: str) -> bool:
+    """Returns True if the IP belongs to loopback, private, link-local, multicast, or reserved ranges."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _resolves_to_disallowed_ip(hostname: str) -> bool:
+    """Checks DNS resolution of a hostname against disallowed internal/metadata IP ranges."""
+    clean_host = hostname.strip().rstrip(".").lower()
+    if clean_host == "localhost" or clean_host.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(clean_host)
+        return _is_disallowed_ip(clean_host)
+    except ValueError:
+        pass
+
+    try:
+        addr_info = socket.getaddrinfo(clean_host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+
+    for entry in addr_info:
+        sockaddr = entry[4]
+        if sockaddr:
+            resolved_ip = str(sockaddr[0]).split("%")[0]
+            if _is_disallowed_ip(resolved_ip):
+                return True
+    return False
+
+
+def is_valid_webhook_url(url: Optional[str], allow_private: bool = False) -> bool:
     """
-    Validates that a webhook URL uses only http or https schemes and has a valid network location.
-    Prevents unsafe schemes (e.g. file://, ftp://) from reaching urllib.request.urlopen.
+    Validates that a webhook URL uses only http/https schemes, has a valid host,
+    and (unless allow_private=True) does not target localhost or private/metadata IP ranges.
     """
     if not url or not isinstance(url, str):
         return False
@@ -40,7 +82,21 @@ def is_valid_webhook_url(url: Optional[str]) -> bool:
         parsed = urllib.parse.urlparse(stripped)
     except ValueError:
         return False
-    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc and parsed.hostname)
+    if parsed.scheme.lower() not in ("http", "https") or not (parsed.netloc and parsed.hostname):
+        return False
+
+    if not allow_private:
+        hostname = parsed.hostname.strip().rstrip(".").lower()
+        if hostname == "localhost" or hostname.endswith(".localhost"):
+            return False
+        try:
+            ipaddress.ip_address(hostname)
+            if _is_disallowed_ip(hostname):
+                return False
+        except ValueError:
+            pass
+
+    return True
 
 
 class AlertDispatcher:
@@ -113,15 +169,20 @@ class AlertDispatcher:
     # =========================================================================
 
     def _send_webhook(self, alert: Dict[str, Any]) -> None:
-        """Sends HTTP POST to configured webhook endpoint after URL scheme validation."""
+        """Sends HTTP POST to configured webhook endpoint after URL & SSRF validation."""
         cfg = self.notifier_config
         url = cfg.webhook_url
-        if not is_valid_webhook_url(url):
-            logger.warning("Rejected invalid webhook URL: %r", url)
+        if not is_valid_webhook_url(url, allow_private=cfg.allow_private_webhooks):
+            logger.warning("Rejected invalid or disallowed webhook URL: %r", url)
             return
 
         assert url is not None
         target_url = url.strip()
+        if not cfg.allow_private_webhooks:
+            parsed = urllib.parse.urlparse(target_url)
+            if parsed.hostname and _resolves_to_disallowed_ip(parsed.hostname):
+                logger.warning("Blocked SSRF webhook target resolving to private/local IP: %r", target_url)
+                return
         fmt = cfg.webhook_format.lower()
         payload_data = self._format_webhook_payload(alert, fmt)
 
