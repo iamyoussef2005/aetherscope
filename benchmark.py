@@ -10,7 +10,6 @@ Usage:
 """
 
 import argparse
-import os
 import random
 import sys
 import time
@@ -23,8 +22,8 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-from config import AnomalyThresholds, BaselineConfig, DPIConfig
-from detector import AnomalyDetector, calculate_shannon_entropy
+from aetherscope.config import BaselineConfig, DPIConfig
+from aetherscope.detector import AnomalyDetector, calculate_shannon_entropy
 
 
 def generate_synthetic_packets(count: int = 50000) -> List[Dict[str, Any]]:
@@ -45,7 +44,7 @@ def generate_synthetic_packets(count: int = 50000) -> List[Dict[str, Any]]:
         "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1\r\n",
     ]
 
-    packets = []
+    packets: List[Dict[str, Any]] = []
     base_ts = time.time() - 300.0
 
     for i in range(count):
@@ -91,7 +90,7 @@ def benchmark_entropy(samples: int = 100000) -> Dict[str, Any]:
 
 
 def run_benchmark(packet_count: int = 50000) -> None:
-    """Executes comparative benchmark test suite."""
+    """Executes comparative benchmark test suite and verifies baseline + alert triggers."""
     print("=" * 75)
     print(f" [BENCHMARK] AetherScope Throughput & Performance ({packet_count:,} packets)")
     print("=" * 75)
@@ -99,6 +98,7 @@ def run_benchmark(packet_count: int = 50000) -> None:
     print("\n1. Generating synthetic traffic batch in memory...")
     pkts = generate_synthetic_packets(packet_count)
     print(f"   Generated {len(pkts):,} packets successfully.")
+    last_ts = float(pkts[-1]["timestamp"]) if pkts else time.time()
 
     # 1. Benchmark Shannon Entropy
     print("\n2. Micro-benchmarking Shannon Entropy Engine...")
@@ -121,10 +121,12 @@ def run_benchmark(packet_count: int = 50000) -> None:
     elapsed_l4 = t1 - t0
     rate_l4 = packet_count / max(elapsed_l4, 1e-6)
     latency_l4 = (elapsed_l4 / packet_count) * 1_000_000
+    l4_status = detector_l4.get_baseline_status(now=last_ts)
 
     print(f"   * Sustained Rate : {rate_l4:,.0f} packets/sec")
     print(f"   * Packet Latency : {latency_l4:.2f} us/packet")
     print(f"   * Elapsed Time   : {elapsed_l4:.3f} s")
+    print(f"   * Baseline       : {l4_status['samples_count']} samples ({l4_status['state']})")
     print(f"   * Alerts Raised  : {alerts_l4:,}")
 
     # 3. Benchmark Engine: Full L3/L4 + Layer 7 Deep Packet Inspection (DPI ON)
@@ -146,11 +148,24 @@ def run_benchmark(packet_count: int = 50000) -> None:
     elapsed_dpi = t1 - t0
     rate_dpi = packet_count / max(elapsed_dpi, 1e-6)
     latency_dpi = (elapsed_dpi / packet_count) * 1_000_000
+    dpi_status = detector_dpi.get_baseline_status(now=last_ts)
 
     print(f"   * Sustained Rate : {rate_dpi:,.0f} packets/sec")
     print(f"   * Packet Latency : {latency_dpi:.2f} us/packet")
     print(f"   * Elapsed Time   : {elapsed_dpi:.3f} s")
+    print(f"   * Baseline       : {dpi_status['samples_count']} samples ({dpi_status['state']})")
     print(f"   * Alerts Raised  : {alerts_dpi:,}")
+
+    # Sanity checks ensuring historical timestamp replay triggers baseline updates & alerts
+    if packet_count >= 2000:
+        if l4_status["samples_count"] <= 0 or dpi_status["samples_count"] <= 0:
+            raise RuntimeError(
+                "Benchmark verification failed: baseline profilers recorded zero updates."
+            )
+        if alerts_dpi <= 0:
+            raise RuntimeError(
+                "Benchmark verification failed: DPI engine raised zero alerts."
+            )
 
     dpi_overhead_pct = ((latency_dpi - latency_l4) / latency_l4) * 100.0 if latency_l4 > 0 else 0.0
 
@@ -169,7 +184,7 @@ def run_benchmark(packet_count: int = 50000) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="PacketSentry Performance Benchmark")
+    parser = argparse.ArgumentParser(description="AetherScope Performance Benchmark")
     parser.add_argument(
         "--packets",
         type=int,

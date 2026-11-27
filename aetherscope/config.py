@@ -3,7 +3,7 @@ AetherScope: Configuration Module
 =================================
 Centralized configuration management for thresholds, dynamic statistical
 baselining, Layer 7 Deep Packet Inspection (DPI), outbound alert dispatchers
-(Webhooks, Syslog/CEF), authentication, and logging settings.
+(Webhooks, Syslog/CEF/RFC-5424), authentication, and logging settings.
 """
 
 import os
@@ -11,20 +11,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-
-# Base directory of the application
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-LOG_DIR = BASE_DIR / "logs"
-
-# Ensure runtime directories exist
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-LOG_DIR.mkdir(parents=True, exist_ok=True)
+# Repository root directory (parent of the `aetherscope` package)
+BASE_DIR: Path = Path(__file__).resolve().parent.parent
+DATA_DIR: Path = BASE_DIR / "data"
+LOG_DIR: Path = BASE_DIR / "logs"
 
 
 @dataclass
 class DatabaseConfig:
     """Database connection and batching configuration."""
+
     db_path: Path = field(
         default_factory=lambda: Path(
             os.getenv("AETHERSCOPE_DB_PATH", str(DATA_DIR / "aetherscope.db"))
@@ -43,10 +39,13 @@ class DatabaseConfig:
 @dataclass
 class SnifferConfig:
     """Packet sniffer parameters and buffer management."""
+
     interface: Optional[str] = os.getenv("AETHERSCOPE_INTERFACE", None)
     bpf_filter: Optional[str] = os.getenv("AETHERSCOPE_BPF_FILTER", None)
     promiscuous: bool = os.getenv("AETHERSCOPE_PROMISCUOUS", "true").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     )
     packet_queue_maxsize: int = int(os.getenv("AETHERSCOPE_QUEUE_SIZE", "10000"))
     store_payload: bool = True  # Enable for Layer 7 DPI inspection
@@ -60,6 +59,7 @@ class AuthConfig:
     Credentials are NEVER hardcoded: if not supplied via environment,
     a cryptographically secure random password is generated on initial run.
     """
+
     auth_enabled: bool = os.getenv(
         "AETHERSCOPE_AUTH_ENABLED", "true"
     ).lower() in ("1", "true", "yes")
@@ -74,9 +74,10 @@ class AuthConfig:
 @dataclass
 class NotifierConfig:
     """
-    Outbound Alert Integration & SIEM Export (Webhooks, Slack, Discord, Syslog/CEF).
+    Outbound Alert Integration & SIEM Export (Webhooks, Slack, Discord, Syslog/CEF/RFC-5424).
     Dispatches alerts asynchronously without blocking packet capture pipeline.
     """
+
     webhook_enabled: bool = os.getenv(
         "AETHERSCOPE_WEBHOOK_ENABLED", "false"
     ).lower() in ("1", "true", "yes")
@@ -100,6 +101,7 @@ class BaselineConfig:
     Enables unsupervised online statistical learning using Welford's algorithm
     and adaptive Z-Score deviation analysis with baseline poisoning defense.
     """
+
     dynamic_mode_enabled: bool = os.getenv(
         "AETHERSCOPE_DYNAMIC_MODE", "true"
     ).lower() in ("1", "true", "yes")
@@ -128,6 +130,7 @@ class DPIConfig:
     Enables Shannon entropy analysis for DNS tunneling/exfiltration,
     cleartext credential leak detection, and web exploit signature matching.
     """
+
     dpi_enabled: bool = os.getenv(
         "AETHERSCOPE_DPI_ENABLED", "true"
     ).lower() in ("1", "true", "yes")
@@ -158,6 +161,7 @@ class AnomalyThresholds:
     In dynamic mode, these act as minimum floor baselines to protect
     against zero-variance scenarios and cold-start calibration attacks.
     """
+
     # Global sliding window parameters
     sliding_window_seconds: float = float(
         os.getenv("AETHERSCOPE_WINDOW_SECONDS", "10.0")
@@ -201,6 +205,7 @@ class AnomalyThresholds:
 @dataclass
 class DashboardConfig:
     """Streamlit frontend refresh rate and display limits."""
+
     refresh_interval_seconds: int = int(
         os.getenv("AETHERSCOPE_REFRESH_INTERVAL", "2")
     )
@@ -212,6 +217,7 @@ class DashboardConfig:
 @dataclass
 class AetherScopeConfig:
     """Master application configuration aggregate."""
+
     db: DatabaseConfig = field(default_factory=DatabaseConfig)
     sniffer: SnifferConfig = field(default_factory=SnifferConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
@@ -223,5 +229,13 @@ class AetherScopeConfig:
     log_level: str = os.getenv("AETHERSCOPE_LOG_LEVEL", "INFO")
 
 
-# Global default configuration instance
-config = AetherScopeConfig()
+def ensure_runtime_dirs(cfg: Optional[AetherScopeConfig] = None) -> None:
+    """Create runtime data and log directories if they do not already exist."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if cfg is not None:
+        cfg.db.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+# Global default configuration data object (no filesystem side effects on import)
+config: AetherScopeConfig = AetherScopeConfig()

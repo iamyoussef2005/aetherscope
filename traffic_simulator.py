@@ -22,21 +22,22 @@ import argparse
 import base64
 import os
 import random
-import sys
 import time
-from typing import List, Optional
+
+from aetherscope.database import DatabaseManager
+from aetherscope.detector import AnomalyDetector
+from aetherscope.sniffer import run_demo_replay
 
 try:
     from scapy.all import (
+        DNS,
+        DNSQR,
+        ICMP,
         IP,
         TCP,
         UDP,
-        ICMP,
-        DNS,
-        DNSQR,
         Raw,
         send,
-        sendp,
     )
     SCAPY_AVAILABLE = True
 except ImportError:
@@ -464,8 +465,24 @@ def main():
         action="store_true",
         help="Print Scapy verbose packet transmission output",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Replay synthetic traffic directly into AetherScope detector & DB without raw sockets",
+    )
 
     args = parser.parse_args()
+    if args.offline:
+        log_info(f"Running offline AetherScope replay for scenario '{args.scenario}'...")
+        detector = AnomalyDetector()
+        db = DatabaseManager()
+        summary = run_demo_replay(detector=detector, db=db, scenario=args.scenario)
+        log_success(
+            f"Offline replay complete: {summary['packets_ingested']} packets, "
+            f"{summary['alerts_generated']} alerts ({summary['baseline_state']})."
+        )
+        return
+
     sim = TrafficSimulator(target_ip=args.target, verbose=args.verbose)
 
     if args.scenario == "normal":

@@ -39,10 +39,15 @@ logs/
 *.db-shm
 *.log
 
-# Pytest / coverage
+# Pytest / coverage / linters / typecheckers
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
+
+# Environment secrets
+.env
 
 # Streamlit
 .streamlit/

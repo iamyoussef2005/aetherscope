@@ -5,17 +5,17 @@
 </p>
 
 <p align="center">
-  <strong>Production-grade network packet capture, adaptive statistical baselining, Layer 7 Deep Packet Inspection (DPI), and outbound SIEM telemetry engine.</strong>
+  <strong>Production-grade network packet capture, adaptive statistical baselining, Layer 7 Deep Packet Inspection (DPI), offline PCAP/demo replay, and outbound SIEM telemetry engine.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/iamyoussef2005/aetherscope/actions"><img src="https://img.shields.io/badge/CI%2FCD-Passing-brightgreen.svg" alt="CI/CD Status"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/Engine-Scapy%202.5-orange.svg" alt="Scapy">
-  <img src="https://img.shields.io/badge/Throughput-138k%20pkts%2Fs-purple.svg" alt="138k pkts/s">
+  <img src="https://img.shields.io/badge/Engine-Scapy%202.5%2B-orange.svg" alt="Scapy">
+  <img src="https://img.shields.io/badge/Throughput-233k%20pkts%2Fs-purple.svg" alt="233k pkts/s">
   <img src="https://img.shields.io/badge/Detection-Dynamic%20Baselining%20%7C%20Z--Score-indigo.svg" alt="Dynamic Baselining">
   <img src="https://img.shields.io/badge/DPI-Shannon%20Entropy%20%7C%20L7%20Signatures-pink.svg" alt="DPI Layer 7">
-  <img src="https://img.shields.io/badge/Integrations-Webhooks%20%7C%20Syslog%20CEF-blueviolet.svg" alt="SIEM Integrations">
+  <img src="https://img.shields.io/badge/Integrations-Webhooks%20%7C%20Syslog%20CEF%20%2F%20RFC5424-blueviolet.svg" alt="SIEM Integrations">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
 </p>
 
@@ -23,23 +23,25 @@
 
 ## 📌 Executive Summary
 
-**AetherScope** is a full-stack, enterprise-grade Security Operations Center (SOC) telemetry and intrusion detection platform. It combines real-time network traffic ingestion with multi-layer threat analysis:
-- **Layer 3/4 Header & Volumetric Analysis**: Live packet capture, connection tracking, and an **Adaptive Statistical Baselining Engine (Welford's Algorithm + Z-Score Deviation Analysis)** to pinpoint volumetric anomalies (TCP SYN Floods, Port Scanning, Bandwidth Spikes).
-- **Layer 7 Deep Packet Inspection (DPI)**: Real-time **Shannon Entropy Analysis** on DNS subdomains to uncover C2 DNS Tunneling & Data Exfiltration, regex-compiled payload signature matching for web exploits (SQLi, XSS, Path Traversal, Log4Shell, RCE), and plaintext credential leak detection.
-- **Outbound Alert Forwarding**: Built-in, non-blocking asynchronous dispatching to **SIEMs (Syslog / ArcSight CEF)**, **Slack**, **Discord**, and **Generic JSON Webhooks**.
-- **Secure SOC Access Control**: Protected by **PBKDF2-HMAC-SHA256** salted authentication, constant-time verification against timing attacks, role-based permissions (Admin & Analyst), and brute-force lockout safeguards with zero hardcoded credentials.
+**AetherScope** (`v2.0.0`) is a modular Security Operations Center (SOC) telemetry and intrusion detection platform combining live packet capture, zero-privilege offline PCAP/demo replay, and multi-layer threat analysis:
+
+- **Layer 3/4 Header & Volumetric Analysis**: Live Scapy capture, offline `.pcap`/`.pcapng` ingestion, and an **Adaptive Statistical Baselining Engine (Welford's Algorithm + EWMA + Z-Score Deviation Analysis)** to pinpoint TCP SYN Floods, Port Scanning, and Bandwidth Spikes.
+- **Layer 7 Deep Packet Inspection (DPI)**: Real-time **Shannon Entropy Analysis** on DNS subdomains (`extract_dns_subdomain`) to uncover C2 DNS Tunneling & Data Exfiltration while avoiding false positives on long low-entropy CDN/AWS domains, plus regex-compiled signatures for web exploits (SQLi, XSS, Path Traversal, Command Injection, Log4Shell) and cleartext credential/API token/JWT leaks.
+- **Zero-Root Offline PCAP & Demo Replay**: Built-in **Offline PCAP Upload & Demo Replay** directly inside the Streamlit SOC dashboard and via `traffic_simulator.py --offline`, allowing full evaluation without `root` or `CAP_NET_RAW`.
+- **Outbound Alert Forwarding**: Non-blocking asynchronous dispatching (`AlertDispatcher`) to **SIEMs (Syslog / ArcSight CEF & RFC-5424)**, **Slack**, **Discord**, and **Generic JSON Webhooks** with `http`/`https` URL validation.
+- **Pure-Python Authentication & Strict RBAC**: **PBKDF2-HMAC-SHA256** salted hashing, constant-time `hmac.compare_digest` verification, thread-safe server-side brute-force lockout per username, and strict role separation between **SOC Administrator** and **Security Analyst**.
 
 ---
 
 ## ⚡ Performance & Benchmark Metrics
 
-Benchmarked on standard x86_64 architecture using pure Python standard library:
+Measured with `python benchmark.py --packets 50000` inside `.venv` (Python 3.14.4, pure-Python detection engine, zero packet drops):
 
-| Inspection Mode | Sustained Throughput | Per-Packet Latency | Drops / Errors |
-| :--- | :--- | :--- | :--- |
-| **Layer 3/4 Header & Baselining (DPI OFF)** | **~138,000 packets/sec** | **7.24 µs** | **0% (Zero Drops)** |
-| **Full L3/L4 + Layer 7 DPI (DPI ON)** | **~52,000 packets/sec** | **19.21 µs** | **0% (Zero Drops)** |
-| **Shannon Entropy Unit Engine** | **~167,000 calculations/sec** | **5.98 µs** | **0%** |
+| Inspection Mode | Sustained Throughput | Per-Packet Latency | Elapsed Time (50k pkts) | Baseline / Alerts |
+| :--- | :--- | :--- | :--- | :--- |
+| **Layer 3/4 Header & Baselining (DPI OFF)** | **233,815 packets/sec** | **4.28 µs** | **0.214 s** | 33 samples (`ACTIVE_DEFENSE`), 0 alerts |
+| **Full L3/L4 + Layer 7 DPI (DPI ON)** | **96,980 packets/sec** | **10.31 µs** | **0.516 s** | 33 samples (`ACTIVE_DEFENSE`), 2,132 alerts |
+| **Shannon Entropy Unit Engine** | **396,191 calculations/sec** | **2.52 µs** | — | 100,000 unit evaluations |
 
 > 💡 *Run the reproducible benchmark on your system anytime via:*
 > ```bash
@@ -52,89 +54,54 @@ Benchmarked on standard x86_64 architecture using pure Python standard library:
 
 | OSI Layer | Threat Vector | Detection Methodology | Typical Severity |
 | :--- | :--- | :--- | :--- |
-| **Layer 7 (DPI)** | **DNS Tunneling & C2 Exfil** | **Shannon Entropy Calculation** ($H \ge 3.65\text{ bits/char}$) on FQDN subdomains + query length anomaly ($> 48\text{ chars}$) | <span style="color:red">🔴 CRITICAL</span> |
-| **Layer 7 (DPI)** | **Log4Shell (CVE-2021-44228)** | Signature matching for `${jndi:(ldap\|rmi\|dns\|nis):...}` payloads in HTTP/TCP text | <span style="color:red">🔴 CRITICAL</span> |
-| **Layer 7 (DPI)** | **Web Exploits (SQLi, XSS, RCE)** | High-throughput regex matching on URI parameters and POST payloads (`UNION SELECT`, `<script>`, `../../etc/passwd`, command pipes) | <span style="color:orange">🟡 WARNING</span> / <span style="color:red">🔴 CRITICAL</span> |
-| **Layer 7 (DPI)** | **Plaintext Credential Leaks** | Inspects unencrypted transit for `password=`, `api_key=`, `Authorization: Basic`, and JWT Bearer tokens | <span style="color:orange">🟡 WARNING</span> |
-| **Layer 4** | **TCP SYN Flood** | Dynamic statistical deviation: $Z_{\text{syn\_rate}} \ge +3.0\sigma$ and $\text{SYN/ACK Ratio} \ge 3.0$ | <span style="color:red">🔴 CRITICAL</span> |
-| **Layer 4** | **Port Scanning (Recon)** | Dynamic port diversity deviation: $Z_{\text{port\_diversity}} \ge +3.0\sigma$ distinct ports in window | <span style="color:orange">🟡 WARNING</span> |
-| **Layer 3/4** | **Bandwidth / Volume Surge** | Statistical rate deviation: $Z_{\text{pkt\_rate}} \ge +3.0\sigma$ or $Z_{\text{byte\_rate}} \ge +3.0\sigma$ above EWMA baseline | <span style="color:orange">🟡 WARNING</span> |
+| **Layer 7 (DPI)** | **DNS Tunneling & C2 Exfil** | **Shannon Entropy** ($H \ge 3.65\text{ bits/char}$) on extracted subdomains (`extract_dns_subdomain`) + query/label length heuristics (suppresses low-entropy CDN/AWS domains) | 🔴 CRITICAL / 🟡 WARNING |
+| **Layer 7 (DPI)** | **Log4Shell (CVE-2021-44228) & RCE** | Signature matching for `${jndi:(ldap\|rmi\|dns\|nis\|iiop):...}` and OS command injection pipes (`; whoami`, `\| cat /etc/`) | 🔴 CRITICAL |
+| **Layer 7 (DPI)** | **Web Exploits (SQLi, XSS, Traversal)** | High-throughput regex matching on HTTP URIs & payloads (`UNION SELECT`, `<script>`, `../../../../etc/passwd`) | 🟡 WARNING |
+| **Layer 7 (DPI)** | **Plaintext Credential & Token Leaks** | Inspects unencrypted transit for `password=`, `api_key=`, `Authorization: Basic`, and `Bearer` JWT tokens (redacted in alerts) | 🟡 WARNING |
+| **Layer 4** | **TCP SYN Flood** | Dynamic Z-Score deviation ($Z_{\text{syn\_rate}} \ge +3.0\sigma$) + SYN/ACK ratio ($\ge 3.0$) with static safety floors during warmup | 🔴 CRITICAL / 🟡 WARNING |
+| **Layer 4** | **Port Scanning (Recon)** | Dynamic port diversity deviation ($Z_{\text{port\_diversity}} \ge +3.0\sigma$) across distinct destination ports in sliding window | 🔴 CRITICAL / 🟡 WARNING |
+| **Layer 3/4** | **Bandwidth / Volume Surge** | Packet and byte rate Z-Score deviation ($Z \ge +3.0\sigma$) above learned EWMA baseline | 🔴 CRITICAL / 🟡 WARNING |
 
 ---
 
 ## 🛡️ Calibration Safeguards & Baseline Poisoning Defense
 
-A common vulnerability in adaptive anomaly detectors is the **Cold-Start / Calibration Attack**:
-* **The Threat**: What happens if an attacker attacks the network during the initial 30-second learning window, or tries to slowly "train" the baseline into accepting high attack volumes as normal?
-* **AetherScope's Multi-Tier Defense**:
-  1. **Static Safety Floors Active During Warmup**: During the initial calibration window ($\approx 30\text{s}$), hard safety floors remain fully active. Any attack (e.g. 50 SYNs or SQLi exploits) is caught and flagged immediately.
-  2. **Outlier Sample Rejection (Anti-Poisoning Filter)**: Any traffic burst that triggers an anomaly or exceeds $4.0\times$ current rate is **automatically excluded from the Welford statistical estimators**. This prevents malicious actors from poisoning your baseline.
+- **Historical & Live Timestamp Anchoring**: `AnomalyDetector` anchors `init_timestamp`, `last_periodic_eval_time`, and `last_cleanup_time` to the first ingested packet's timestamp, enabling accurate baselining on both live traffic and historical PCAP replays.
+- **Static Safety Floors During Warmup**: During the initial calibration period (default `30.0s` / `10` samples), static thresholds catch SYN floods, port scans, and DPI threats immediately.
+- **Anti-Poisoning Outlier Rejection**: Bursts exceeding $4.0\times$ the learned mean packet rate (with `>= volume_spike_min_packets`) are excluded from `OnlineWelfordEstimator` updates so attackers cannot skew normal baselines.
 
 ---
 
 ## 📡 Outbound Integrations & SIEM Forwarding
 
-Alerts are dispatched asynchronously via a dedicated non-blocking worker thread:
+Alerts are queued and dispatched asynchronously via `AlertDispatcher`:
 
-1. **Webhooks**: Supports Generic JSON, Slack block attachments, and Discord rich embeds.
-2. **Syslog / ArcSight CEF (Common Event Format)**:
-   ```text
-   CEF:0|AetherScope|AetherScope-NIDS|1.2.0|DNS_TUNNELING_EXFILTRATION|DNS_TUNNELING_EXFILTRATION|10|src=192.168.1.188 dst=8.8.8.8 dpt=53 msg=DNS Tunneling detected
-   ```
-
----
-
-## 🔒 Authentication & Access Control (RBAC)
-
-Zero hardcoded passwords:
-- On initial launch, a cryptographically secure random password is generated and displayed in the server console, then persisted to `data/.admin_secret`.
-- You can override credentials anytime via environment variables:
-  ```bash
-  export AETHERSCOPE_ADMIN_USER="admin"
-  export AETHERSCOPE_ADMIN_PASSWORD="MyCustomSecurePassword123!"
-  ```
+1. **Webhooks (`http://` / `https://` validated via `is_valid_webhook_url`)**: Generic JSON, Slack block attachments, and Discord rich embeds.
+2. **Syslog (`UDP` or `TCP`, `CEF` or `RFC5424`)**:
+   - **ArcSight CEF**:
+     ```text
+     CEF:0|AetherScope|AetherScope-NIDS|2.0.0|DNS_TUNNELING_EXFILTRATION|DNS_TUNNELING_EXFILTRATION|10|src=192.168.1.188 dst=8.8.8.8 dpt=53 msg=...
+     ```
+   - **Syslog RFC-5424**:
+     ```text
+     <130>1 2023-11-14T22:13:20Z host AetherScope 1234 WEB_EXPLOIT_SQL_INJECTION [aetherscope@32473 severity="CRITICAL" src="10.1.2.3" dst="10.0.0.1" dpt="443"] ...
+     ```
 
 ---
 
-## 🏗️ System Architecture
+## 🔒 Authentication & Role-Based Access Control (RBAC)
 
-```mermaid
-flowchart TD
-    subgraph Ingestion["Packet Capture & DPI Ingestion (sniffer.py)"]
-        NIC["Host Network Interface"] -->|Raw Frames| SnifferThread["Scapy Capture Worker Thread"]
-        SnifferThread -->|L3/L4 Headers + L7 DNS/Payload| Queue["Thread-Safe queue.Queue (Buffer: 10,000)"]
-    end
+AetherScope separates authentication logic (`aetherscope/auth.py`) from the Streamlit gate (`aetherscope/auth_ui.py`):
 
-    subgraph Detection["Multi-Layer Detection Engine (detector.py)"]
-        Queue -->|Consume| PipelineWorker["Pipeline Worker Thread"]
-        PipelineWorker --> L4Engine["L4 Statistical Engine"]
-        PipelineWorker --> L7Engine["L7 DPI Engine"]
-        
-        L4Engine --> Welford["Welford Estimator + Anti-Poisoning Filter"]
-        L4Engine --> ZScore{"Z-Score Checks (SYN, Ports, Vol)"}
-        
-        L7Engine --> Entropy["Shannon Entropy Calculator"]
-        L7Engine --> SigMatcher["Exploit & Leak Regex Matcher"]
-    end
+- **Zero Hardcoded Passwords**: On initial startup, if `AETHERSCOPE_ADMIN_PASSWORD` / `AETHERSCOPE_ANALYST_PASSWORD` are unset, cryptographically random passwords are generated, printed once to `stderr`, and persisted with `0600` permissions to `data/.admin_secret` and `data/.analyst_secret`. Plaintext secrets are never kept in `_user_store`.
+- **PBKDF2-HMAC-SHA256 & Lockout**: 100,000-iteration salted PBKDF2 hashes verified with `hmac.compare_digest`, paired with thread-safe per-username brute-force lockout (`AETHERSCOPE_MAX_LOGIN_ATTEMPTS=5`, `AETHERSCOPE_LOCKOUT_SECONDS=30`).
+- **Role Permissions**:
+  - **SOC Administrator (`admin`)**: Full access — can start/stop live capture, purge the database (`CLEAR DB`), recalibrate baselines, adjust Z-score/DPI thresholds, configure and test Webhook/Syslog integrations, and run Offline PCAP / Demo Replay.
+  - **Security Analyst (`analyst`)**: Read-only operations mode — can view live telemetry, filter packets/alerts, inspect Layer 7 DPI & DNS forensics, and run read-only dashboard filtering, while capture controls, threshold tuning, database purge, and SIEM settings remain locked.
 
-    subgraph Dispatch["Outbound Integrations (notifier.py)"]
-        Detection --> Dispatcher["Alert Dispatcher (Async Queue)"]
-        Dispatcher --> Webhook["Webhooks (Slack / Discord / SIEM)"]
-        Dispatcher --> Syslog["Syslog / ArcSight CEF Exporter"]
-    end
-
-    subgraph Storage["Persistence & Analytics (database.py)"]
-        PipelineWorker -->|Batched Bulk Insert| DB[(SQLite WAL Database)]
-        Detection --> DB
-    end
-
-    subgraph Dashboard["SOC Interactive Frontend (app.py)"]
-        AuthGate["🔐 PBKDF2 Authentication Gate (auth.py)"] --> StreamlitApp["Streamlit SOC Dashboard"]
-        DB --> StreamlitApp
-        StreamlitApp --> Charts["Plotly Live Bandwidth & Rates"]
-        StreamlitApp --> DPITab["Layer 7 DPI & DNS Entropy Table"]
-        StreamlitApp --> AlertFeed["Multi-Layer Threat Incident Feed"]
-    end
+To configure credentials or settings via environment variables, copy [`.env.example`](.env.example) to `.env`:
+```bash
+cp .env.example .env
 ```
 
 ---
@@ -143,94 +110,98 @@ flowchart TD
 
 ```text
 aetherscope/
-├── config.py                 # Centralized configuration, thresholds, baselining & DPI settings
-├── auth.py                   # PBKDF2 authentication, RBAC & secure random secret generator
-├── notifier.py               # Asynchronous alert forwarder (Webhooks, Slack, Discord, Syslog/CEF)
-├── database.py               # SQLite WAL-mode storage engine & analytics queries
-├── detector.py               # Welford statistical estimators, Shannon entropy & L7 regex engines
-├── sniffer.py                # Multi-threaded Scapy packet capture with L7 payload extraction
-├── app.py                    # Streamlit real-time SOC dashboard with Auth Gate, Plotly & DPI
-├── traffic_simulator.py      # Multi-scenario traffic, DPI attacks, and baseline warmup generator
+├── aetherscope/
+│   ├── __init__.py           # Package metadata (__version__ = "2.0.0"), zero import side effects
+│   ├── config.py             # Centralized AETHERSCOPE_* dataclasses & ensure_runtime_dirs()
+│   ├── auth.py               # Pure-Python PBKDF2 authentication, RBAC & server-side lockout
+│   ├── auth_ui.py            # Streamlit login gate, session helpers & logout UI
+│   ├── notifier.py           # Async alert forwarder (Webhooks, Slack, Discord, Syslog CEF/RFC5424)
+│   ├── database.py           # SQLite WAL-mode storage engine, analytics queries & pruning
+│   ├── detector.py           # Welford statistical estimators, Shannon entropy & L7 regex DPI
+│   └── sniffer.py            # Live Scapy pipeline, offline ingest_pcap() & run_demo_replay()
+├── app.py                    # Streamlit real-time SOC dashboard with RBAC, Plotly & PCAP/Demo UI
+├── traffic_simulator.py      # Multi-scenario Scapy + --offline traffic & attack simulator
 ├── benchmark.py              # Performance throughput benchmarking tool (pkts/sec & latency)
-├── requirements.txt          # Python dependency specifications
-├── Dockerfile                # Multi-stage container with libpcap & raw socket support
-├── docker-compose.yml        # Orchestration with host networking
+├── pyproject.toml            # Package definition, dev extras, pytest/ruff/mypy configuration
+├── requirements.txt          # Runtime Python dependency specifications
+├── .env.example              # Documented AETHERSCOPE_* environment variables template
+├── Dockerfile                # Multi-stage non-root runtime container with libpcap support
+├── docker-compose.yml        # Container orchestration with host networking & capability caps
+├── .dockerignore             # Docker build context exclusions
+├── .gitignore                # Git exclusion rules
 ├── project_structure.txt     # Directory tree specification
 ├── README.md                 # Project documentation & usage guide
 ├── LICENSE                   # MIT License
-├── .gitignore                # Git exclusion rules
 ├── .github/
 │   └── workflows/
-│       └── ci.yml            # Automated GitHub Actions CI/CD matrix test runner
+│       └── ci.yml            # GitHub Actions CI/CD (ruff, mypy, pytest, benchmark, Docker)
 └── tests/
-    ├── test_detector.py      # Automated test suite for anomaly & DPI detection algorithms
-    ├── test_auth.py          # Automated test suite for authentication and password hashing
-    └── test_notifier.py      # Automated test suite for SIEM, CEF and Webhook formats
+    ├── test_auth.py          # Auth, PBKDF2, secret persistence & brute-force lockout tests
+    ├── test_detector.py      # Anomaly detection, baseline poisoning, DPI & DB tests
+    ├── test_notifier.py      # CEF, RFC-5424, Webhook payloads, severity & URL safety tests
+    └── test_sniffer.py       # Synthetic Scapy parsing, PCAP replay, demo replay & pruning tests
 ```
 
 ---
 
 ## 🚀 Quickstart Guide
 
-### 1. Installation (Local)
+### 1. Local Installation
 ```bash
-# Clone the repository
 git clone https://github.com/iamyoussef2005/aetherscope.git
 cd aetherscope
 
-# Create and activate virtual environment
-python -m venv venv
-# Linux / macOS:
-source venv/bin/activate
-# Windows:
-.\venv\Scripts\Activate.ps1
+python3 -m venv .venv
+source .venv/bin/activate
 
-# Install dependencies
 pip install --upgrade pip
-pip install -r requirements.txt
+pip install -e ".[dev]"
+# Or runtime-only: pip install -r requirements.txt
 ```
 
 ### 2. Launch the SOC Dashboard
 ```bash
 streamlit run app.py
 ```
-Open **`http://localhost:8501`** in your browser. Check the terminal output on first run for your auto-generated administrator password.
+Open **`http://localhost:8501`**. Check the server console output on first launch for the generated `admin` and `analyst` passwords (also persisted in `data/.admin_secret` and `data/.analyst_secret`).
 
----
+### 3. Offline PCAP Analysis & Demo Replay (No Root Required)
+You can exercise the full multi-layer detection engine and dashboard without raw socket privileges or `sudo`:
 
-### 3. Or Run with Docker (1 Command)
+- **Inside the Dashboard**: Expand **"📦 Offline PCAP Upload & Demo Replay (No Root Required)"** at the top of the SOC view to either:
+  - Upload any `.pcap` / `.pcapng` file and click **🔬 Analyze Uploaded PCAP** (`ingest_pcap`), or
+  - Select a scenario (`all`, `normal`, `warmup`, `port_scan`, `syn_flood`, `dns_tunneling`, `web_exploits`, `cred_leak`, `volume_spike`) and run a one-click **Demo Replay** (`run_demo_replay`).
+- **From the CLI (Offline Mode)**:
+  ```bash
+  # Replay all multi-layer scenarios directly into detector & SQLite DB without root
+  python traffic_simulator.py --offline --scenario all
+
+  # Or target a specific scenario
+  python traffic_simulator.py --offline --scenario dns_tunneling
+  ```
+
+### 4. Live Packet Capture & Scapy Traffic Simulation (Optional Root / `CAP_NET_RAW`)
+For live NIC sniffing, run as a user with `CAP_NET_RAW`/`CAP_NET_ADMIN` or use Docker:
 ```bash
 docker compose up --build
 ```
-
----
-
-### 4. Run Multi-Layer Attack Simulations
+To inject live Scapy packets on the loopback/host interface:
 ```bash
-# 1. Warm up baseline estimators
-python traffic_simulator.py --scenario warmup --duration 25
-
-# 2. Simulate Layer 7 DNS Tunneling & Data Exfiltration
-python traffic_simulator.py --scenario dns_tunneling --count 30
-
-# 3. Simulate Web Exploits (SQLi, XSS, Log4Shell)
-python traffic_simulator.py --scenario web_exploits --count 20
-
-# 4. Simulate Cleartext Credential Leaks
-python traffic_simulator.py --scenario cred_leak --count 15
-
-# 5. Run full multi-layer demonstration suite
 python traffic_simulator.py --scenario all
 ```
 
----
-
-### 5. Run Automated Tests & Benchmarks
+### 5. Automated Quality Checks, Tests & Benchmark
 ```bash
-# Run full automated test suite (16 tests)
-python -m unittest discover -s tests
+# Lint & formatting checks
+ruff check .
 
-# Run performance throughput benchmark
+# Static type checking
+mypy aetherscope
+
+# Full automated test suite (26 tests)
+pytest -v
+
+# Performance throughput benchmark (50,000 packets)
 python benchmark.py --packets 50000
 ```
 

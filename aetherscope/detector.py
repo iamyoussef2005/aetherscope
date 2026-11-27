@@ -10,7 +10,7 @@ Enterprise-grade, multi-layered threat detection combining:
    - Web Application Exploits (SQLi, XSS, Path Traversal, RCE, Log4Shell)
    - Cleartext Credential & API Token Exfiltration Leakage
 5. Hybrid Safety Boundaries & Deduplication Cooldown Cache
-6. Asynchronous Outbound Alert Dispatching (Webhooks, Slack, Discord, Syslog/CEF)
+6. Callback-based Outbound Alert Dispatching
 """
 
 import collections
@@ -21,10 +21,9 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
-from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
-from config import AnomalyThresholds, BaselineConfig, DPIConfig, config
-from notifier import notifier
+from aetherscope.config import AnomalyThresholds, BaselineConfig, DPIConfig, config
 
 logger = logging.getLogger("AetherScope.Detector")
 
@@ -36,7 +35,7 @@ class OnlineWelfordEstimator:
     time-series tracking in O(1) time and memory.
     """
 
-    def __init__(self, ewma_alpha: float = 0.05):
+    def __init__(self, ewma_alpha: float = 0.05) -> None:
         self.count: int = 0
         self.mean: float = 0.0
         self.M2: float = 0.0
@@ -106,9 +105,24 @@ def calculate_shannon_entropy(text: str) -> float:
     return entropy
 
 
+def extract_dns_subdomain(domain: str) -> str:
+    """
+    Extracts the subdomain prefix from a DNS query domain, excluding the apex domain
+    (e.g., 'a8f3.tunnel.exfil-c2.net' -> 'a8f3.tunnel', 'google.com' -> 'google').
+    """
+    clean_domain = domain.lower().strip().rstrip(".")
+    if not clean_domain:
+        return ""
+    labels = [lbl for lbl in clean_domain.split(".") if lbl]
+    if not labels:
+        return ""
+    return ".".join(labels[:-2]) if len(labels) > 2 else labels[0]
+
+
 @dataclass
 class AnomalyAlert:
     """Represents a generated security incident or anomaly alert."""
+
     alert_type: str
     severity: str
     source_ip: str
@@ -135,14 +149,18 @@ class AnomalyDetector:
         thresholds: Optional[AnomalyThresholds] = None,
         baseline_cfg: Optional[BaselineConfig] = None,
         dpi_cfg: Optional[DPIConfig] = None,
-    ):
-        self.cfg = thresholds or config.thresholds
-        self.base_cfg = baseline_cfg or config.baseline
-        self.dpi_cfg = dpi_cfg or config.dpi
+        on_alert: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.cfg: AnomalyThresholds = thresholds or config.thresholds
+        self.base_cfg: BaselineConfig = baseline_cfg or config.baseline
+        self.dpi_cfg: DPIConfig = dpi_cfg or config.dpi
+        self.on_alert: Optional[Callable[[Dict[str, Any]], None]] = on_alert
         self.lock = threading.Lock()
 
-        # Engine initialization time for learning / calibration phase
-        self.init_timestamp: float = time.time()
+        # Anchored to the first processed packet timestamp for live + PCAP replay accuracy
+        self.init_timestamp: Optional[float] = None
+        self.last_cleanup_time: Optional[float] = None
+        self.last_periodic_eval_time: Optional[float] = None
 
         # Statistical Profilers (Online Welford Estimators)
         self.pkt_rate_profiler = OnlineWelfordEstimator(
@@ -152,9 +170,6 @@ class AnomalyDetector:
             ewma_alpha=self.base_cfg.ewma_decay_alpha
         )
         self.syn_rate_profiler = OnlineWelfordEstimator(
-            ewma_alpha=self.base_cfg.ewma_decay_alpha
-        )
-        self.syn_ack_ratio_profiler = OnlineWelfordEstimator(
             ewma_alpha=self.base_cfg.ewma_decay_alpha
         )
         self.port_diversity_profiler = OnlineWelfordEstimator(
@@ -171,15 +186,8 @@ class AnomalyDetector:
         # Volume spike tracking: sliding window of (timestamp, packet_len)
         self.volume_window: Deque[Tuple[float, int]] = deque()
 
-        # DNS Query tracking: Domain -> deque of timestamps
-        self.dns_query_events: Dict[str, Deque[float]] = defaultdict(deque)
-
         # Alert deduplication cache: (alert_type, source_ip) -> last_fired_timestamp
         self.alert_cooldown_map: Dict[Tuple[str, str], float] = {}
-
-        # Maintenance tracker
-        self.last_cleanup_time: float = time.time()
-        self.last_periodic_eval_time: float = time.time()
 
         # Compiled DPI Exploit Regexes for high-throughput matching
         self._init_dpi_signatures()
@@ -227,23 +235,31 @@ class AnomalyDetector:
         """Determines if the engine has completed its initial baseline learning period."""
         if not self.base_cfg.dynamic_mode_enabled:
             return True
-        ts = now or time.time()
-        elapsed = ts - self.init_timestamp
+        if self.init_timestamp is None:
+            return False
+        ts = now if now is not None else time.time()
+        elapsed = max(0.0, ts - self.init_timestamp)
         samples_ok = (
             self.pkt_rate_profiler.count >= self.base_cfg.min_learning_samples
         )
         time_ok = elapsed >= self.base_cfg.learning_period_seconds
         return samples_ok and time_ok
 
-    def get_baseline_status(self) -> Dict[str, Any]:
+    def get_baseline_status(self, now: Optional[float] = None) -> Dict[str, Any]:
         """Provides real-time forensic metadata on learned baseline distributions."""
-        now = time.time()
-        elapsed = now - self.init_timestamp
-        target_time = max(self.base_cfg.learning_period_seconds, 1.0)
-        progress = min(1.0, elapsed / target_time)
-        calibrated = self.is_calibrated(now)
+        ts = now if now is not None else time.time()
 
         with self.lock:
+            if self.init_timestamp is None:
+                elapsed = 0.0
+                progress = 0.0
+                calibrated = not self.base_cfg.dynamic_mode_enabled
+            else:
+                elapsed = max(0.0, ts - self.init_timestamp)
+                target_time = max(self.base_cfg.learning_period_seconds, 1.0)
+                progress = min(1.0, elapsed / target_time)
+                calibrated = self.is_calibrated(ts)
+
             return {
                 "dynamic_mode_enabled": self.base_cfg.dynamic_mode_enabled,
                 "dpi_enabled": self.dpi_cfg.dpi_enabled,
@@ -289,30 +305,38 @@ class AnomalyDetector:
         """
         Main entrypoint: analyzes Layer 3/4 headers & Layer 7 payloads,
         updates statistical estimators, evaluates multi-layer anomalies,
-        and dispatches outbound SIEM notifications.
+        and invokes the registered on_alert callback if provided.
         """
         alerts: List[AnomalyAlert] = []
-        now = packet.get("timestamp", time.time())
+        raw_ts = packet.get("timestamp")
+        now = float(raw_ts) if raw_ts is not None else time.time()
         src_ip = packet.get("src_ip")
         dst_ip = packet.get("dst_ip")
-        protocol = packet.get("protocol", "").upper()
+        protocol = str(packet.get("protocol", "")).upper()
         dst_port = packet.get("dst_port")
-        length = packet.get("length", 0)
-        tcp_flags = packet.get("tcp_flags", "")
+        length = int(packet.get("length", 0) or 0)
+        tcp_flags = str(packet.get("tcp_flags", "") or "")
         dns_query = packet.get("dns_query")
-        payload_text = packet.get("payload_text", "")
+        payload_text = str(packet.get("payload_text", "") or "")
 
         if not src_ip:
             return []
 
         with self.lock:
+            if self.init_timestamp is None:
+                self.init_timestamp = now
+            if self.last_periodic_eval_time is None:
+                self.last_periodic_eval_time = now
+            if self.last_cleanup_time is None:
+                self.last_cleanup_time = now
+
             # 1. Update Sliding Volume Window
             self.volume_window.append((now, length))
 
             # 2. Layer 7 DPI: DNS Tunneling & Exfiltration Analysis
             if self.dpi_cfg.dpi_enabled and dns_query:
                 dns_alert = self._eval_dns_tunneling(
-                    src_ip, dst_ip, dns_query, now
+                    src_ip, dst_ip, str(dns_query), now
                 )
                 if dns_alert:
                     alerts.append(dns_alert)
@@ -373,10 +397,13 @@ class AnomalyDetector:
                 self._prune_stale_data(now)
                 self.last_cleanup_time = now
 
-        # Convert to dictionary and dispatch outbound notifications
         alert_dicts = [a.to_dict() for a in alerts]
-        for a_dict in alert_dicts:
-            notifier.dispatch_alert(a_dict)
+        if self.on_alert is not None:
+            for a_dict in alert_dicts:
+                try:
+                    self.on_alert(a_dict)
+                except Exception as exc:
+                    logger.warning(f"Alert callback error: {exc}")
 
         return alert_dicts
 
@@ -389,26 +416,39 @@ class AnomalyDetector:
     ) -> Optional[AnomalyAlert]:
         """
         Detects DNS Tunneling and C2 Data Exfiltration using:
-        - Shannon Entropy of FQDN subdomains (high randomness/base64 encoding)
-        - FQDN length anomaly (> 48 chars)
-        - Single label length anomaly (> 26 chars)
+        - Shannon Entropy of FQDN subdomains (high randomness/base64/base32 encoding)
+        - FQDN length anomaly combined with entropy or suspicious label characteristics
         """
-        clean_domain = dns_query.lower().strip()
-        labels = clean_domain.split(".")
+        clean_domain = dns_query.lower().strip().rstrip(".")
+        if not clean_domain:
+            return None
+        labels = [lbl for lbl in clean_domain.split(".") if lbl]
+        if not labels:
+            return None
 
-        # Extract subdomain prefix (ignoring apex domain e.g. .com / .org)
-        subdomain_part = ".".join(labels[:-2]) if len(labels) > 2 else labels[0]
+        subdomain_part = extract_dns_subdomain(clean_domain)
         entropy = calculate_shannon_entropy(subdomain_part)
-        max_label_len = max(len(l) for l in labels) if labels else 0
+        max_label_len = max((len(lbl) for lbl in labels), default=0)
         total_len = len(clean_domain)
+        sub_labels = labels[:-2] if len(labels) > 2 else labels[:1]
 
         is_high_entropy = entropy >= self.dpi_cfg.dns_entropy_threshold
         is_long_query = total_len >= self.dpi_cfg.dns_query_len_threshold
         is_long_label = max_label_len >= self.dpi_cfg.dns_single_label_threshold
+        has_unhyphenated_long_label = any(
+            len(lbl) >= self.dpi_cfg.dns_single_label_threshold and "-" not in lbl
+            for lbl in sub_labels
+        )
 
-        # Alert if high entropy + long query (classic tunneling fingerprint)
+        # Require entropy or suspicious label structure even on >=64 char queries so
+        # legitimate low-entropy CDN/AWS hostnames are not falsely flagged by length alone.
         is_tunneling = (is_high_entropy and (is_long_query or is_long_label)) or (
             total_len >= 64
+            and (
+                (has_unhyphenated_long_label and entropy >= 3.0)
+                or (is_long_label and entropy >= 3.35)
+                or (len(sub_labels) >= 5 and entropy >= 3.45)
+            )
         )
 
         if is_tunneling:
@@ -417,7 +457,11 @@ class AnomalyDetector:
                 return None
 
             self.alert_cooldown_map[dedup_key] = now
-            severity = "CRITICAL" if entropy >= 4.0 or total_len > 70 else "WARNING"
+            severity = (
+                "CRITICAL"
+                if entropy >= 4.0 or (is_high_entropy and total_len > 70)
+                else "WARNING"
+            )
 
             desc = (
                 f"DNS Tunneling / Data Exfiltration detected from {src_ip}: "
@@ -436,6 +480,7 @@ class AnomalyDetector:
                 details={
                     "detection_mode": "DPI_ENTROPY_ANALYSIS",
                     "dns_query": clean_domain,
+                    "subdomain": subdomain_part,
                     "shannon_entropy": round(entropy, 2),
                     "entropy_threshold": self.dpi_cfg.dns_entropy_threshold,
                     "query_length": total_len,
@@ -466,7 +511,11 @@ class AnomalyDetector:
 
                 self.alert_cooldown_map[dedup_key] = now
                 matched_snippet = match.group(0)[:60]
-                severity = "CRITICAL" if attack_name in ("LOG4SHELL_JNDI", "COMMAND_INJECTION") else "WARNING"
+                severity = (
+                    "CRITICAL"
+                    if attack_name in ("LOG4SHELL_JNDI", "COMMAND_INJECTION")
+                    else "WARNING"
+                )
 
                 desc = (
                     f"Layer 7 Web Exploit attempt detected ({attack_name}) from {src_ip}: "
@@ -514,8 +563,11 @@ class AnomalyDetector:
                     return None
 
                 self.alert_cooldown_map[dedup_key] = now
-                raw_val = match.group(2) if match.lastindex and match.lastindex >= 2 else match.group(1)
-                # Redact value for privacy
+                raw_val = (
+                    match.group(2)
+                    if match.lastindex and match.lastindex >= 2
+                    else match.group(1)
+                )
                 redacted = (
                     raw_val[:2] + ("*" * (len(raw_val) - 4)) + raw_val[-2:]
                     if len(raw_val) > 4
@@ -540,7 +592,11 @@ class AnomalyDetector:
                         "detection_mode": "DPI_DATA_LEAK_INSPECTION",
                         "leak_category": leak_type,
                         "redacted_token": redacted,
-                        "field_identifier": match.group(1) if match.lastindex and match.lastindex >= 2 else leak_type,
+                        "field_identifier": (
+                            match.group(1)
+                            if match.lastindex and match.lastindex >= 2
+                            else leak_type
+                        ),
                     },
                 )
         return None
@@ -564,7 +620,6 @@ class AnomalyDetector:
         byte_rate = sum(recent_pkts) / duration
 
         # Baseline Poisoning Defense: reject outlier surge samples during training
-        is_calibrated = self.is_calibrated(now)
         current_mean = self.pkt_rate_profiler.adaptive_mean
 
         if (
@@ -573,13 +628,15 @@ class AnomalyDetector:
             and pkt_rate > (current_mean * 4.0)
             and len(recent_pkts) >= self.cfg.volume_spike_min_packets
         ):
-            logger.debug(f"Outlier burst ({pkt_rate:.1f} pkts/s) rejected from baseline update.")
+            logger.debug(
+                f"Outlier burst ({pkt_rate:.1f} pkts/s) rejected from baseline update."
+            )
         else:
             self.pkt_rate_profiler.update(pkt_rate)
             self.byte_rate_profiler.update(byte_rate)
 
         # Sample normal port diversity
-        for ip, probes in list(self.ip_port_probes.items()):
+        for probes in list(self.ip_port_probes.values()):
             distinct_cnt = len(
                 {port for ts, _, port in probes if ts >= window_start}
             )
@@ -587,7 +644,7 @@ class AnomalyDetector:
                 self.port_diversity_profiler.update(float(distinct_cnt))
 
         # Sample normal SYN rates
-        for ip, syn_q in list(self.ip_syn_events.items()):
+        for syn_q in list(self.ip_syn_events.values()):
             syn_cnt = sum(1 for ts in syn_q if ts >= window_start)
             syn_rate = syn_cnt / duration
             if syn_cnt < self.cfg.syn_flood_min_syn_count:
@@ -615,7 +672,8 @@ class AnomalyDetector:
         syn_count = sum(1 for ts in syn_queue if ts >= window_start)
         ack_count = sum(1 for ts in ack_queue if ts >= window_start)
 
-        syn_rate = syn_count / self.cfg.sliding_window_seconds
+        duration = max(self.cfg.sliding_window_seconds, 1.0)
+        syn_rate = syn_count / duration
         syn_ack_ratio = syn_count / max(ack_count, 1)
 
         calibrated = self.is_calibrated(now)
@@ -784,8 +842,9 @@ class AnomalyDetector:
         if current_packet_count < self.cfg.volume_spike_min_packets:
             return None
 
-        current_pkt_rate = current_packet_count / self.cfg.sliding_window_seconds
-        current_byte_rate = current_byte_count / self.cfg.sliding_window_seconds
+        duration = max(self.cfg.sliding_window_seconds, 1.0)
+        current_pkt_rate = current_packet_count / duration
+        current_byte_rate = current_byte_count / duration
         current_bw_kbps = (current_byte_rate * 8.0) / 1000.0
 
         calibrated = self.is_calibrated(now)
@@ -849,7 +908,9 @@ class AnomalyDetector:
 
     def _is_cooling_down(self, key: Tuple[str, str], now: float) -> bool:
         """Determines if a duplicate alert is suppressed under active cooldown."""
-        last_time = self.alert_cooldown_map.get(key, 0.0)
+        last_time = self.alert_cooldown_map.get(key)
+        if last_time is None:
+            return False
         return (now - last_time) < self.cfg.alert_cooldown_seconds
 
     def _prune_stale_data(self, now: float) -> None:
@@ -889,10 +950,10 @@ class AnomalyDetector:
 
         # Prune Port Probes
         stale_probe_ips = []
-        for ip, q in self.ip_port_probes.items():
-            while q and q[0][0] < cutoff:
-                q.popleft()
-            if not q:
+        for ip, probe_q in self.ip_port_probes.items():
+            while probe_q and probe_q[0][0] < cutoff:
+                probe_q.popleft()
+            if not probe_q:
                 stale_probe_ips.append(ip)
         for ip in stale_probe_ips:
             del self.ip_port_probes[ip]
@@ -908,7 +969,9 @@ class AnomalyDetector:
     def reset(self) -> None:
         """Resets all internal sliding window states, baseline profilers, and estimators."""
         with self.lock:
-            self.init_timestamp = time.time()
+            self.init_timestamp = None
+            self.last_cleanup_time = None
+            self.last_periodic_eval_time = None
             self.pkt_rate_profiler = OnlineWelfordEstimator(
                 ewma_alpha=self.base_cfg.ewma_decay_alpha
             )
@@ -918,9 +981,6 @@ class AnomalyDetector:
             self.syn_rate_profiler = OnlineWelfordEstimator(
                 ewma_alpha=self.base_cfg.ewma_decay_alpha
             )
-            self.syn_ack_ratio_profiler = OnlineWelfordEstimator(
-                ewma_alpha=self.base_cfg.ewma_decay_alpha
-            )
             self.port_diversity_profiler = OnlineWelfordEstimator(
                 ewma_alpha=self.base_cfg.ewma_decay_alpha
             )
@@ -928,10 +988,5 @@ class AnomalyDetector:
             self.ip_ack_events.clear()
             self.ip_port_probes.clear()
             self.volume_window.clear()
-            self.dns_query_events.clear()
             self.alert_cooldown_map.clear()
             logger.info("AetherScope anomaly baselines and state tables reset.")
-
-
-# Singleton global detector instance
-detector = AnomalyDetector()

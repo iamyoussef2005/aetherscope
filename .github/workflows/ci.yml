@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: Test & Validate Suite (Python ${{ matrix.python-version }})
+    name: Test, Lint & Typecheck (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -30,18 +30,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libpcap-dev
 
-      - name: Install Python Dependencies
+      - name: Install Package & Dev Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -e ".[dev]"
 
-      - name: Syntax & Compilation Verification
+      - name: Run Ruff Linter
         run: |
-          python -m py_compile config.py auth.py notifier.py database.py detector.py sniffer.py app.py traffic_simulator.py benchmark.py
+          ruff check .
 
-      - name: Run Automated Pytest / Unittest Test Suites
+      - name: Run Mypy Type Checker
         run: |
-          python -m unittest discover -s tests
+          mypy aetherscope
+
+      - name: Run Automated Pytest Suite
+        run: |
+          pytest -v
 
       - name: Run Performance Benchmark Smoke Test
         run: |

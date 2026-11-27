@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
-from config import config
+from aetherscope.config import config, ensure_runtime_dirs
 
 logger = logging.getLogger("AetherScope.Database")
 
@@ -22,8 +22,9 @@ logger = logging.getLogger("AetherScope.Database")
 class DatabaseManager:
     """Manages SQLite schema initialization, connection lifecycle, and queries."""
 
-    def __init__(self, db_path: Optional[Union[str, Path]] = None):
-        self.db_path = Path(db_path) if db_path else config.db.db_path
+    def __init__(self, db_path: Optional[Union[str, Path]] = None) -> None:
+        self.db_path: Path = Path(db_path) if db_path else config.db.db_path
+        ensure_runtime_dirs()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
 
@@ -38,8 +39,6 @@ class DatabaseManager:
         )
         conn.row_factory = sqlite3.Row
         try:
-            # Enable WAL mode and performance pragmas
-            conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA cache_size = -64000;")  # 64MB cache
             conn.execute("PRAGMA temp_store = MEMORY;")
@@ -48,8 +47,11 @@ class DatabaseManager:
             conn.close()
 
     def init_db(self) -> None:
-        """Initializes tables and high-speed analytical indexes."""
+        """Initializes WAL mode, database tables, and high-speed analytical indexes."""
         with self.get_connection() as conn:
+            if config.db.enable_wal_mode:
+                conn.execute("PRAGMA journal_mode = WAL;")
+
             with conn:
                 # 1. Packets Table (with L7 DPI metadata)
                 conn.execute(
@@ -104,12 +106,15 @@ class DatabaseManager:
 
                 # Ensure backward-compatible column migration
                 existing_cols = {
-                    row["name"] for row in conn.execute("PRAGMA table_info(packets);").fetchall()
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(packets);").fetchall()
                 }
                 if "dns_query" not in existing_cols:
                     conn.execute("ALTER TABLE packets ADD COLUMN dns_query TEXT;")
                 if "payload_snippet" not in existing_cols:
-                    conn.execute("ALTER TABLE packets ADD COLUMN payload_snippet TEXT;")
+                    conn.execute(
+                        "ALTER TABLE packets ADD COLUMN payload_snippet TEXT;"
+                    )
 
                 # Analytical indexes for fast sub-second querying
                 conn.execute(
@@ -134,7 +139,7 @@ class DatabaseManager:
                     "CREATE INDEX IF NOT EXISTS idx_metrics_timestamp ON traffic_metrics(timestamp);"
                 )
 
-        logger.info(f"Database initialized successfully at {self.db_path}")
+        logger.info("Database initialized successfully at %s", self.db_path)
 
     # =========================================================================
     # Data Ingestion Methods (Bulk & Transactional)
@@ -367,7 +372,7 @@ class DatabaseManager:
         with self.get_connection() as conn:
             cursor = conn.execute(
                 """
-                SELECT protocol, COUNT(*) as count, SUM(length) as total_bytes
+                SELECT protocol, COUNT(*) as count, COALESCE(SUM(length), 0) as total_bytes
                 FROM packets
                 WHERE timestamp >= ?
                 GROUP BY protocol
@@ -385,7 +390,7 @@ class DatabaseManager:
         with self.get_connection() as conn:
             cursor_src = conn.execute(
                 """
-                SELECT src_ip, COUNT(*) as packet_count, SUM(length) as total_bytes
+                SELECT src_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
                 FROM packets
                 WHERE timestamp >= ?
                 GROUP BY src_ip
@@ -398,7 +403,7 @@ class DatabaseManager:
 
             cursor_dst = conn.execute(
                 """
-                SELECT dst_ip, COUNT(*) as packet_count, SUM(length) as total_bytes
+                SELECT dst_ip, COUNT(*) as packet_count, COALESCE(SUM(length), 0) as total_bytes
                 FROM packets
                 WHERE timestamp >= ?
                 GROUP BY dst_ip
@@ -418,11 +423,11 @@ class DatabaseManager:
             # Packet aggregate
             cursor = conn.execute(
                 """
-                SELECT 
-                    COUNT(*) as total_packets,
+                SELECT
+                    COALESCE(COUNT(*), 0) as total_packets,
                     COALESCE(SUM(length), 0) as total_bytes,
-                    COUNT(DISTINCT src_ip) as unique_sources,
-                    COUNT(DISTINCT dst_ip) as unique_destinations
+                    COALESCE(COUNT(DISTINCT src_ip), 0) as unique_sources,
+                    COALESCE(COUNT(DISTINCT dst_ip), 0) as unique_destinations
                 FROM packets
                 WHERE timestamp >= ?
                 """,
@@ -433,12 +438,12 @@ class DatabaseManager:
             # Alert aggregate
             cursor_alerts = conn.execute(
                 """
-                SELECT 
-                    COUNT(*) as total_alerts,
-                    SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END) as critical_alerts,
-                    SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END) as warning_alerts,
-                    SUM(CASE WHEN severity = 'INFO' THEN 1 ELSE 0 END) as info_alerts,
-                    SUM(CASE WHEN alert_type LIKE 'DNS%' OR alert_type LIKE 'WEB%' OR alert_type LIKE 'DATA%' THEN 1 ELSE 0 END) as dpi_threats
+                SELECT
+                    COALESCE(COUNT(*), 0) as total_alerts,
+                    COALESCE(SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END), 0) as critical_alerts,
+                    COALESCE(SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END), 0) as warning_alerts,
+                    COALESCE(SUM(CASE WHEN severity = 'INFO' THEN 1 ELSE 0 END), 0) as info_alerts,
+                    COALESCE(SUM(CASE WHEN alert_type LIKE 'DNS%' OR alert_type LIKE 'WEB%' OR alert_type LIKE 'DATA%' THEN 1 ELSE 0 END), 0) as dpi_threats
                 FROM anomalies
                 WHERE timestamp >= ?
                 """,
@@ -466,11 +471,11 @@ class DatabaseManager:
             "unique_destinations": pkg_stats["unique_destinations"],
             "current_bandwidth_kbps": round(current_bandwidth_kbps, 2),
             "current_bandwidth_mbps": round(current_bandwidth_kbps / 1000.0, 3),
-            "total_alerts": alert_stats["total_alerts"] or 0,
-            "critical_alerts": alert_stats["critical_alerts"] or 0,
-            "warning_alerts": alert_stats["warning_alerts"] or 0,
-            "info_alerts": alert_stats["info_alerts"] or 0,
-            "dpi_threats": alert_stats["dpi_threats"] or 0,
+            "total_alerts": alert_stats["total_alerts"],
+            "critical_alerts": alert_stats["critical_alerts"],
+            "warning_alerts": alert_stats["warning_alerts"],
+            "info_alerts": alert_stats["info_alerts"],
+            "dpi_threats": alert_stats["dpi_threats"],
         }
 
     def clear_database(self) -> None:
@@ -498,7 +503,3 @@ class DatabaseManager:
                     "DELETE FROM traffic_metrics WHERE timestamp < ?", (cutoff_time,)
                 )
                 return c1.rowcount, c2.rowcount, c3.rowcount
-
-
-# Singleton global database manager
-db = DatabaseManager()

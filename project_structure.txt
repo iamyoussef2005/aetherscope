@@ -1,24 +1,31 @@
 aetherscope/
-├── config.py                 # Centralized configuration, thresholds, baselining & DPI settings
-├── auth.py                   # PBKDF2 authentication, RBAC & secure random secret generator
-├── notifier.py               # Asynchronous alert forwarder (Webhooks, Slack, Discord, Syslog/CEF)
-├── database.py               # SQLite WAL-mode storage engine & analytics queries
-├── detector.py               # Welford statistical estimators, Shannon entropy & L7 regex engines
-├── sniffer.py                # Multi-threaded Scapy packet capture with L7 payload extraction
-├── app.py                    # Streamlit real-time SOC dashboard with Auth Gate, Plotly & DPI
-├── traffic_simulator.py      # Multi-scenario traffic, DPI attacks, and baseline warmup generator
+├── aetherscope/
+│   ├── __init__.py           # Package metadata (__version__ = "2.0.0"), zero import side effects
+│   ├── config.py             # Centralized AETHERSCOPE_* dataclasses & ensure_runtime_dirs()
+│   ├── auth.py               # Pure-Python PBKDF2 authentication, RBAC & server-side lockout
+│   ├── auth_ui.py            # Streamlit login gate, session helpers & logout UI
+│   ├── notifier.py           # Async alert forwarder (Webhooks, Slack, Discord, Syslog CEF/RFC5424)
+│   ├── database.py           # SQLite WAL-mode storage engine, analytics queries & pruning
+│   ├── detector.py           # Welford statistical estimators, Shannon entropy & L7 regex DPI
+│   └── sniffer.py            # Live Scapy pipeline, offline ingest_pcap() & run_demo_replay()
+├── app.py                    # Streamlit real-time SOC dashboard with RBAC, Plotly & PCAP/Demo UI
+├── traffic_simulator.py      # Multi-scenario Scapy + --offline traffic & attack simulator
 ├── benchmark.py              # Performance throughput benchmarking tool (pkts/sec & latency)
-├── requirements.txt          # Python dependency specifications
-├── Dockerfile                # Multi-stage container with libpcap & raw socket support
-├── docker-compose.yml        # Orchestration with host networking
-├── project_structure.txt     # Directory tree specification
-├── README.md                 # Project documentation & usage guide
-├── LICENSE                   # MIT License
+├── pyproject.toml            # Package definition, dev extras, pytest/ruff/mypy configuration
+├── requirements.txt          # Runtime Python dependency specifications
+├── .env.example              # Documented AETHERSCOPE_* environment variables template
+├── Dockerfile                # Multi-stage non-root runtime container with libpcap support
+├── docker-compose.yml        # Container orchestration with host networking & capability caps
+├── .dockerignore             # Docker build context exclusions
 ├── .gitignore                # Git exclusion rules
+├── project_structure.txt     # Directory tree specification
+├── README.md                 # Project documentation, RBAC, offline PCAP/Demo & benchmark guide
+├── LICENSE                   # MIT License (AetherScope Contributors)
 ├── .github/
 │   └── workflows/
-│       └── ci.yml            # Automated GitHub Actions CI/CD matrix test runner
+│       └── ci.yml            # GitHub Actions CI/CD (ruff, mypy, pytest, benchmark, Docker)
 └── tests/
-    ├── test_detector.py      # Automated test suite for anomaly & DPI detection algorithms
-    ├── test_auth.py          # Automated test suite for authentication and password hashing
-    └── test_notifier.py      # Automated test suite for SIEM, CEF and Webhook formats
+    ├── test_auth.py          # Auth, PBKDF2, secret persistence & brute-force lockout tests
+    ├── test_detector.py      # Anomaly detection, baseline poisoning, DPI & DB tests
+    ├── test_notifier.py      # CEF, RFC-5424, Webhook payloads, severity & URL safety tests
+    └── test_sniffer.py       # Synthetic Scapy parsing, PCAP replay, demo replay & pruning tests
